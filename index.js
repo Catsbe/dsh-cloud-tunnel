@@ -9,8 +9,11 @@ import { dirname, join } from "node:path";
 export const name = "dsh-cloud-tunnel";
 export const inject = ["webServer"];
 
-const CONFIG_FILE = join(homedir(), ".dsh", "cloud-tunnel-config.json");
-const PID_FILE = join(homedir(), ".dsh", "cloud-tunnel-ssh.pid");
+const DSH_HOME = process.env.DSH_HOME && process.env.DSH_HOME.trim()
+  ? process.env.DSH_HOME.trim()
+  : join(homedir(), ".dsh");
+const CONFIG_FILE = join(DSH_HOME, "cloud-tunnel-config.json");
+const PID_FILE = join(DSH_HOME, "cloud-tunnel-ssh.pid");
 const BRIDGE_COOKIE_NAME = "dsh-bridge-session";
 const BRIDGE_SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const DSH_COOKIE_TTL_MS = 24 * 3600 * 1000;
@@ -49,7 +52,7 @@ function getDefaultConfig() {
     localPort: 58000,
     publicUrl: "",
     autoStart: true,
-    lanDirectEnabled: false,
+    lanDirectEnabled: true,
     bridgeToken: ""
   };
 }
@@ -62,7 +65,7 @@ function loadConfig() {
       const raw = readFileSync(CONFIG_FILE, "utf8").replace(/^\uFEFF/, "");
       const data = JSON.parse(raw);
       cfg = { ...cfg, ...data };
-      cfg.lanDirectEnabled = Boolean(data.lanDirectEnabled);
+      cfg.lanDirectEnabled = data.lanDirectEnabled !== undefined ? Boolean(data.lanDirectEnabled) : true;
     } else {
       needsSave = true;
     }
@@ -128,14 +131,16 @@ function getLanIps() {
 // Read DSH signing secret from .credentials.yaml
 function loadDshSecret() {
   try {
-    const credPath = join(homedir(), ".dsh", ".credentials.yaml");
+    const credPath = join(DSH_HOME, ".credentials.yaml");
     if (!existsSync(credPath)) return null;
     const yaml = readFileSync(credPath, "utf8");
-    const match = yaml.match(/secret:\s*([A-Za-z0-9_-]+)/);
+    const scopedMatch = yaml.match(/(?:browser-session|client-connection\/browser-session)[\s\S]{0,400}?secret:\s*["']?([A-Za-z0-9_-]{20,})["']?/);
+    const match = scopedMatch || yaml.match(/secret:\s*["']?([A-Za-z0-9_-]{20,})["']?/);
     if (!match) return null;
     const value = match[1];
     const padding = "=".repeat((4 - value.length % 4) % 4);
-    return Buffer.from(value.replaceAll("-", "+").replaceAll("_", "/") + padding, "base64");
+    const buf = Buffer.from(value.replaceAll("-", "+").replaceAll("_", "/") + padding, "base64");
+    return buf.byteLength === 32 ? buf : null;
   } catch (e) {
     console.error("[dsh-cloud-tunnel] Failed to load DSH secret:", e.message);
     return null;
@@ -144,11 +149,27 @@ function loadDshSecret() {
 
 let cachedSecret = loadDshSecret();
 
-function mintDshCookie(port) {
+function resolveDshAuthorityHost(rawHost) {
+  const h = typeof rawHost === "string" ? rawHost.trim() : "";
+  if (!h || h === "0.0.0.0" || h === "::") return "127.0.0.1";
+  if (h.includes(":") && !h.startsWith("[")) return `[${h}]`;
+  return h;
+}
+
+function resolveDshConnectHost(rawHost) {
+  const h = typeof rawHost === "string" ? rawHost.trim() : "";
+  if (!h || h === "0.0.0.0") return "127.0.0.1";
+  if (h === "::") return "::1";
+  if (h.startsWith("[") && h.endsWith("]")) return h.slice(1, -1);
+  return h;
+}
+
+function mintDshCookie(port, targetHost = "127.0.0.1", isHttps = false) {
   if (!cachedSecret) cachedSecret = loadDshSecret();
   if (!cachedSecret) return null;
 
-  const authority = `127.0.0.1:${port}`;
+  const authHost = resolveDshAuthorityHost(targetHost);
+  const authority = isHttps ? `https://${authHost}:${port}` : `${authHost}:${port}`;
   const COOKIE_PREFIX = "dsh-auth-";
   const cName = COOKIE_PREFIX + encodeBase64Url(createHash("sha256").update(authority).digest());
 
@@ -264,11 +285,10 @@ function getAllLocalIpv4s() {
 
 function cleanupStaleAskpassFiles() {
   try {
-    const dshDir = join(homedir(), ".dsh");
-    if (!existsSync(dshDir)) return;
-    for (const file of readdirSync(dshDir)) {
+    if (!existsSync(DSH_HOME)) return;
+    for (const file of readdirSync(DSH_HOME)) {
       if (/^askpass_.*\.(js|cmd|sh)$/i.test(file)) {
-        try { unlinkSync(join(dshDir, file)); } catch (_) {}
+        try { unlinkSync(join(DSH_HOME, file)); } catch (_) {}
       }
     }
   } catch (_) {}
@@ -354,6 +374,7 @@ export function apply(ctx) {
   let bridgeServer = null;
   let currentBridgePort = null;
   let currentListenHost = null;
+  let bridgeError = null;
   const authFailures = new Map();
   let activeSshProc = null;
   let sshGeneration = 0;
@@ -362,6 +383,7 @@ export function apply(ctx) {
   let lastError = null;
   let retryTimer = null;
   let connectTimer = null;
+  let reconnectAttempts = 0;
   let isDisposing = false;
 
   function enqueueSshOp(fn) {
@@ -387,28 +409,57 @@ export function apply(ctx) {
     } catch (_) {}
   }
 
-  function cleanupStalePidFile() {
+  function cleanupOrphanTunnelProcesses(remotePort, localPort) {
     return new Promise((resolve) => {
+      const forwardSpec = `127.0.0.1:${remotePort}:127.0.0.1:${localPort}`;
+      if (process.platform === "win32") {
+        const psScript = `$ErrorActionPreference='SilentlyContinue'; Get-CimInstance Win32_Process -Filter "Name='ssh.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('${forwardSpec}') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`;
+        execFile(
+          "powershell",
+          ["-NoProfile", "-NonInteractive", "-Command", psScript],
+          { windowsHide: true, timeout: 2500 },
+          () => resolve()
+        );
+      } else {
+        execFile(
+          "pkill",
+          ["-f", `ssh.*-R.*${forwardSpec}`],
+          { timeout: 2000 },
+          () => resolve()
+        );
+      }
+    });
+  }
+
+  function cleanupStalePidFile(remotePort, localPort) {
+    return new Promise((resolve) => {
+      const finishOrphans = () => {
+        if (remotePort && localPort) {
+          cleanupOrphanTunnelProcesses(remotePort, localPort).then(resolve);
+        } else {
+          resolve();
+        }
+      };
       try {
-        if (!existsSync(PID_FILE)) return resolve();
+        if (!existsSync(PID_FILE)) return finishOrphans();
         const pidStr = readFileSync(PID_FILE, "utf8").trim();
         removePidFile();
         const pid = Number(pidStr);
-        if (!Number.isInteger(pid) || pid <= 0) return resolve();
+        if (!Number.isInteger(pid) || pid <= 0) return finishOrphans();
         if (process.platform === "win32") {
-          execFile("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { windowsHide: true }, (err, stdout) => {
+          execFile("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { windowsHide: true, timeout: 2000 }, (err, stdout) => {
             if (!err && stdout && /ssh\.exe/i.test(stdout)) {
-              execFile("taskkill", ["/F", "/T", "/PID", String(pid)], { windowsHide: true }, () => resolve());
+              execFile("taskkill", ["/F", "/T", "/PID", String(pid)], { windowsHide: true, timeout: 2000 }, () => finishOrphans());
             } else {
-              resolve();
+              finishOrphans();
             }
           });
         } else {
           try { process.kill(pid, "SIGTERM"); } catch (_) {}
-          resolve();
+          finishOrphans();
         }
       } catch (_) {
-        resolve();
+        finishOrphans();
       }
     });
   }
@@ -448,6 +499,7 @@ export function apply(ctx) {
   function stopSsh(updateStatus = true) {
     const myGen = ++sshGeneration;
     clearTimers();
+    reconnectAttempts = 0;
     if (updateStatus) {
       sshStatus = "disconnected";
       lastError = null;
@@ -466,199 +518,280 @@ export function apply(ctx) {
     });
   }
 
-  function formatSshError(stderrText, code, remotePort) {
-    const msg = (stderrText || "").trim();
+  function classifySshFailure(stderrText, code, remotePort) {
+    const raw = (stderrText || "").trim();
+    const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const meaningfulLines = lines.filter(l => !/^debug\d+:/i.test(l) && !l.startsWith("Warning: Permanently added"));
+    const msg = meaningfulLines.join("\n") || raw;
+
     if (/remote port forwarding failed/i.test(msg)) {
-      return `服务器远程端口 ${remotePort} 已被占用（可能是残留连接尚未释放），正在等待重试`;
+      return {
+        retryable: true,
+        message: `服务器远程端口 ${remotePort} 已被占用（可能是残留连接尚未释放），正在退避重试`
+      };
     }
-    if (/Permission denied/i.test(msg)) {
-      return "SSH 认证失败：请检查用户名、私钥文件或密码";
+    if (/Permission denied|Too many authentication failures|No more authentication methods/i.test(msg)) {
+      return {
+        retryable: false,
+        message: "SSH 认证失败：请检查用户名、私钥文件或密码（已停止自动重试以避免触发服务器封禁）"
+      };
     }
-    if (/Could not resolve hostname/i.test(msg)) {
-      return "无法解析服务器地址，请检查 IP 或域名";
+    if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(msg)) {
+      return {
+        retryable: false,
+        message: "SSH 主机密钥校验失败：请检查服务器 known_hosts 记录或服务器 IP 是否变更"
+      };
+    }
+    if (/Could not resolve hostname|Name or service not known/i.test(msg)) {
+      return {
+        retryable: false,
+        message: "无法解析服务器地址，请检查 IP 或域名配置"
+      };
     }
     if (/Connection refused/i.test(msg)) {
-      return "服务器拒绝连接，请检查服务器 IP 与 SSH 端口";
+      return {
+        retryable: true,
+        message: "服务器拒绝连接，请检查服务器 IP 与 SSH 端口"
+      };
     }
     if (/timed out/i.test(msg)) {
-      return "连接服务器超时，请检查网络、服务器 IP 或安全组防火墙";
+      return {
+        retryable: true,
+        message: "连接服务器超时，请检查网络、服务器 IP 或安全组防火墙"
+      };
     }
-    if (msg) {
-      const firstLine = msg.split(/\r?\n/).find(l => l.trim() && !l.startsWith("Warning: Permanently added")) || msg;
-      return firstLine.trim().slice(0, 220);
+    if (meaningfulLines.length > 0) {
+      return {
+        retryable: true,
+        message: meaningfulLines[0].slice(0, 220)
+      };
     }
-    return `SSH 意外退出 (退出代码: ${code})`;
+    return {
+      retryable: true,
+      message: `SSH 意外退出 (退出代码: ${code})`
+    };
   }
 
   function startSsh() {
     const myGen = ++sshGeneration;
     clearTimers();
+    if (config.enabled && config.serverHost && config.serverHost.trim()) {
+      sshStatus = "connecting";
+      lastError = null;
+    }
     return enqueueSshOp(async () => {
       const prevProc = activeSshProc;
       activeSshProc = null;
       if (prevProc) {
         await killProcessGracefully(prevProc);
       }
-      await cleanupStalePidFile();
+      const remotePort = String(Number(config.remotePort) || 58001);
+      const localPort = String(Number(config.localPort) || 58000);
+      await cleanupStalePidFile(remotePort, localPort);
 
       if (isDisposing || myGen !== sshGeneration) return;
 
-    if (!config.enabled || !config.serverHost || !config.serverHost.trim()) {
-      sshStatus = "disconnected";
+      if (!config.enabled) {
+        sshStatus = "disconnected";
+        lastError = null;
+        return;
+      }
+
+      if (!config.serverHost || !config.serverHost.trim()) {
+        sshStatus = "error";
+        lastError = "请先填写云服务器 IP / 域名并保存配置";
+        return;
+      }
+
+      sshStatus = "connecting";
       lastError = null;
-      return;
-    }
 
-    sshStatus = "connecting";
-    lastError = null;
+      const host = config.serverHost.trim();
+      const port = String(Number(config.serverPort) || 22);
+      const user = (config.serverUser || "root").trim();
 
-    const host = config.serverHost.trim();
-    const port = String(Number(config.serverPort) || 22);
-    const user = (config.serverUser || "root").trim();
-    const remotePort = String(Number(config.remotePort) || 58001);
-    const localPort = String(Number(config.localPort) || 58000);
+      const sshArgs = [
+        "-N",
+        "-T",
+        "-R", `127.0.0.1:${remotePort}:127.0.0.1:${localPort}`,
+        "-p", port,
+        "-o", "LogLevel=DEBUG1",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ConnectTimeout=10"
+      ];
 
-    const sshArgs = [
-      "-N",
-      "-T",
-      "-R", `127.0.0.1:${remotePort}:127.0.0.1:${localPort}`,
-      "-p", port,
-      "-o", "StrictHostKeyChecking=accept-new",
-      "-o", "ServerAliveInterval=15",
-      "-o", "ServerAliveCountMax=3",
-      "-o", "ExitOnForwardFailure=yes",
-      "-o", "ConnectTimeout=10"
-    ];
+      const tempFiles = [];
+      const env = { ...process.env };
 
-    const tempFiles = [];
-    const env = { ...process.env };
+      if (config.authType === "key") {
+        let keyPath = (config.keyPath || "").trim();
+        if (keyPath.startsWith("~")) {
+          keyPath = join(homedir(), keyPath.slice(1));
+        }
+        if (keyPath && existsSync(keyPath)) {
+          sshArgs.push("-o", "BatchMode=yes", "-i", keyPath);
+        } else {
+          lastError = `私钥文件未找到: ${keyPath || "(未填写)"}`;
+          sshStatus = "error";
+          console.error(`[dsh-cloud-tunnel] ${lastError}`);
+          return;
+        }
+      } else if (config.authType === "password") {
+        if (!config.password) {
+          lastError = "未填写 SSH 登录密码";
+          sshStatus = "error";
+          return;
+        }
+        const id = `${Date.now()}_${randomBytes(4).toString("hex")}`;
+        const askpassJs = join(DSH_HOME, `askpass_${id}.js`);
+        // Pass secret via child-only environment variable so no plaintext password is written to disk
+        env.DSH_SSH_ASKPASS_SECRET = config.password;
+        mkdirSync(DSH_HOME, { recursive: true });
+        writeFileSync(askpassJs, `process.stdout.write(process.env.DSH_SSH_ASKPASS_SECRET || "");`, "utf8");
+        if (process.platform !== "win32") {
+          try { chmodSync(askpassJs, 0o600); } catch (_) {}
+        }
+        tempFiles.push(askpassJs);
 
-    if (config.authType === "key") {
-      let keyPath = (config.keyPath || "").trim();
-      if (keyPath.startsWith("~")) {
-        keyPath = join(homedir(), keyPath.slice(1));
-      }
-      if (keyPath && existsSync(keyPath)) {
-        sshArgs.push("-o", "BatchMode=yes", "-i", keyPath);
-      } else {
-        lastError = `私钥文件未找到: ${keyPath || "(未填写)"}`;
-        sshStatus = "error";
-        console.error(`[dsh-cloud-tunnel] ${lastError}`);
-        return;
-      }
-    } else if (config.authType === "password") {
-      if (!config.password) {
-        lastError = "未填写 SSH 登录密码";
-        sshStatus = "error";
-        return;
-      }
-      const id = `${Date.now()}_${randomBytes(4).toString("hex")}`;
-      const askpassJs = join(homedir(), ".dsh", `askpass_${id}.js`);
-      // Pass secret via child-only environment variable so no plaintext password is written to disk
-      env.DSH_SSH_ASKPASS_SECRET = config.password;
-      writeFileSync(askpassJs, `process.stdout.write(process.env.DSH_SSH_ASKPASS_SECRET || "");`, "utf8");
-      if (process.platform !== "win32") {
-        try { chmodSync(askpassJs, 0o600); } catch (_) {}
-      }
-      tempFiles.push(askpassJs);
-
-      if (process.platform === "win32") {
-        const askpassCmd = join(homedir(), ".dsh", `askpass_${id}.cmd`);
-        const cmdContent = `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "${askpassJs}"\r\n`;
-        writeFileSync(askpassCmd, cmdContent, "utf8");
-        tempFiles.push(askpassCmd);
-        env.SSH_ASKPASS = askpassCmd;
-      } else {
-        const askpassSh = join(homedir(), ".dsh", `askpass_${id}.sh`);
-        const shContent = `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "${askpassJs}"\n`;
-        writeFileSync(askpassSh, shContent, "utf8");
-        chmodSync(askpassSh, 0o700);
-        tempFiles.push(askpassSh);
-        env.SSH_ASKPASS = askpassSh;
-      }
-      env.SSH_ASKPASS_REQUIRE = "force";
-      env.DISPLAY = ":0";
-      sshArgs.push("-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive");
-    }
-
-    sshArgs.push(`${user}@${host}`);
-
-    const cleanupTempFiles = () => {
-      for (const f of tempFiles) {
-        try {
-          if (existsSync(f)) unlinkSync(f);
-        } catch (_) {}
-      }
-    };
-
-    try {
-      const proc = spawn("ssh", sshArgs, {
-        env,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"]
-      });
-      activeSshProc = proc;
-      if (proc.pid) {
-        try { writeFileSync(PID_FILE, String(proc.pid), "utf8"); } catch (_) {}
+        if (process.platform === "win32") {
+          const askpassCmd = join(DSH_HOME, `askpass_${id}.cmd`);
+          const cmdContent = `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "${askpassJs}"\r\n`;
+          writeFileSync(askpassCmd, cmdContent, "utf8");
+          tempFiles.push(askpassCmd);
+          env.SSH_ASKPASS = askpassCmd;
+        } else {
+          const askpassSh = join(DSH_HOME, `askpass_${id}.sh`);
+          const shContent = `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "${askpassJs}"\n`;
+          writeFileSync(askpassSh, shContent, "utf8");
+          chmodSync(askpassSh, 0o700);
+          tempFiles.push(askpassSh);
+          env.SSH_ASKPASS = askpassSh;
+        }
+        env.SSH_ASKPASS_REQUIRE = "force";
+        env.DISPLAY = ":0";
+        sshArgs.push("-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive");
       }
 
-      let stderrBuf = "";
+      sshArgs.push(`${user}@${host}`);
 
-      connectTimer = setTimeout(() => {
-        if (proc !== activeSshProc || myGen !== sshGeneration || isDisposing) return;
-        if (sshStatus === "connecting") {
+      const cleanupTempFiles = () => {
+        for (const f of tempFiles) {
+          try {
+            if (existsSync(f)) unlinkSync(f);
+          } catch (_) {}
+        }
+      };
+
+      const markConnected = () => {
+        if (myGen !== sshGeneration || isDisposing) return;
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+        if (sshStatus !== "connected") {
           sshStatus = "connected";
           lastError = null;
+          reconnectAttempts = 0;
           cleanupTempFiles();
           console.log(`[dsh-cloud-tunnel] SSH tunnel established -> ${user}@${host}:${remotePort}`);
         }
-      }, 3500);
+      };
 
-      proc.stderr.on("data", (data) => {
-        if (proc !== activeSshProc || myGen !== sshGeneration) return;
-        const msg = data.toString();
-        stderrBuf += msg;
-        console.warn(`[dsh-cloud-tunnel] SSH stderr: ${msg}`);
-      });
-
-      proc.on("close", (code) => {
-        cleanupTempFiles();
-        if (proc !== activeSshProc || myGen !== sshGeneration) {
-          return;
-        }
-        clearTimers();
-        activeSshProc = null;
-        removePidFile();
-
-        if (isDisposing) return;
-
-        if (!config.enabled) {
-          sshStatus = "disconnected";
-          lastError = null;
-          return;
+      try {
+        const proc = spawn("ssh", sshArgs, {
+          env,
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"]
+        });
+        activeSshProc = proc;
+        if (proc.pid) {
+          try {
+            mkdirSync(DSH_HOME, { recursive: true });
+            writeFileSync(PID_FILE, String(proc.pid), "utf8");
+          } catch (_) {}
         }
 
-        lastError = formatSshError(stderrBuf, code, remotePort);
-        sshStatus = "error";
-        console.log(`[dsh-cloud-tunnel] SSH tunnel exited with code ${code}: ${lastError}`);
+        let stderrBuf = "";
+        let sawDebugOutput = false;
 
-        retryTimer = setTimeout(() => {
-          if (isDisposing || !config.enabled || myGen !== sshGeneration) return;
-          console.log(`[dsh-cloud-tunnel] Reconnecting SSH tunnel...`);
-          startSsh();
-        }, 5000);
-      });
+        connectTimer = setTimeout(() => {
+          if (proc !== activeSshProc || myGen !== sshGeneration || isDisposing) return;
+          if (sshStatus !== "connecting") return;
+          if (!sawDebugOutput) {
+            markConnected();
+            return;
+          }
+          // OpenSSH is active but did not finish remote port forwarding within 15s
+          lastError = "SSH 连接或端口转发超时（15 秒未就绪），正在重试";
+          sshStatus = "error";
+          console.warn(`[dsh-cloud-tunnel] ${lastError}`);
+          killProcessGracefully(proc);
+        }, 15000);
 
-      proc.on("error", (err) => {
-        cleanupTempFiles();
-        if (proc !== activeSshProc || myGen !== sshGeneration) return;
-        clearTimers();
-        activeSshProc = null;
-        removePidFile();
-        lastError = `无法启动 SSH: ${err.message}`;
-        sshStatus = "error";
-        console.error(`[dsh-cloud-tunnel] ${lastError}`);
-      });
+        proc.stderr.on("data", (data) => {
+          if (proc !== activeSshProc || myGen !== sshGeneration) return;
+          const msg = data.toString();
+          stderrBuf = (stderrBuf + msg).slice(-16384);
+          if (/^debug\d+:/im.test(msg)) {
+            sawDebugOutput = true;
+          } else if (msg.trim()) {
+            console.warn(`[dsh-cloud-tunnel] SSH stderr: ${msg.trim()}`);
+          }
+          if (/remote forward success|All remote forwarding requests processed|Allocated port \d+/i.test(stderrBuf)) {
+            markConnected();
+          }
+        });
+
+        proc.on("close", (code) => {
+          cleanupTempFiles();
+          if (proc !== activeSshProc || myGen !== sshGeneration) {
+            return;
+          }
+          clearTimers();
+          activeSshProc = null;
+          removePidFile();
+
+          if (isDisposing) return;
+
+          if (!config.enabled) {
+            sshStatus = "disconnected";
+            lastError = null;
+            return;
+          }
+
+          const failure = classifySshFailure(stderrBuf, code, remotePort);
+          lastError = lastError && sshStatus === "error" && !stderrBuf.trim() ? lastError : failure.message;
+          sshStatus = "error";
+          console.log(`[dsh-cloud-tunnel] SSH tunnel exited with code ${code}: ${lastError}`);
+
+          if (!failure.retryable) {
+            return;
+          }
+
+          const delayMs = Math.min(60000, 5000 * (2 ** Math.min(reconnectAttempts, 4)));
+          reconnectAttempts += 1;
+          retryTimer = setTimeout(() => {
+            if (isDisposing || !config.enabled || myGen !== sshGeneration) return;
+            console.log(`[dsh-cloud-tunnel] Reconnecting SSH tunnel (attempt #${reconnectAttempts})...`);
+            startSsh();
+          }, delayMs);
+        });
+
+        proc.on("error", (err) => {
+          cleanupTempFiles();
+          if (proc !== activeSshProc || myGen !== sshGeneration) return;
+          clearTimers();
+          activeSshProc = null;
+          removePidFile();
+          lastError = err && err.code === "ENOENT"
+            ? "未找到 ssh 命令，请确认系统已安装 OpenSSH Client"
+            : `无法启动 SSH: ${err.message}`;
+          sshStatus = "error";
+          console.error(`[dsh-cloud-tunnel] ${lastError}`);
+        });
       } catch (e) {
         cleanupTempFiles();
         lastError = e.message;
@@ -840,13 +973,23 @@ export function apply(ctx) {
     });
   }
 
-  async function ensureBridge(targetDshPort) {
+  function isBridgeActive() {
+    return Boolean(bridgeServer && bridgeServer.listening);
+  }
+
+  async function ensureBridge(targetDshPort, targetDshHost = "127.0.0.1", targetIsHttps = false) {
     const localPort = Number(config.localPort) || 58000;
     const listenHost = config.lanDirectEnabled ? "0.0.0.0" : "127.0.0.1";
     if (bridgeServer && bridgeServer.listening && currentBridgePort === localPort && currentListenHost === listenHost) {
-      return;
+      bridgeError = null;
+      return true;
     }
     await closeBridgeServer();
+    bridgeError = null;
+
+    const connectHost = resolveDshConnectHost(targetDshHost);
+    const authorityHost = resolveDshAuthorityHost(targetDshHost);
+    const scheme = targetIsHttps ? "https" : "http";
 
     bridgeServer = createServer((req, res) => {
       res.setHeader("X-Content-Type-Options", "nosniff");
@@ -985,6 +1128,7 @@ export function apply(ctx) {
           status: "ok",
           plugin: "dsh-cloud-tunnel",
           auth: true,
+          bridgeActive: isBridgeActive(),
           hostName: hostname(),
           localPort,
           lanIps: config.lanDirectEnabled ? getLanIps() : [],
@@ -994,13 +1138,13 @@ export function apply(ctx) {
         return;
       }
 
-      const localOrigin = `http://127.0.0.1:${targetDshPort}`;
+      const localOrigin = `${scheme}://${authorityHost}:${targetDshPort}`;
       const clientReqHeaders = { ...req.headers };
       delete clientReqHeaders["x-dsh-bridge-token"];
       if (auth.tokenSource === "bearer") {
         delete clientReqHeaders.authorization;
       }
-      clientReqHeaders.host = `127.0.0.1:${targetDshPort}`;
+      clientReqHeaders.host = `${authorityHost}:${targetDshPort}`;
       if (clientReqHeaders.origin !== undefined) {
         clientReqHeaders.origin = localOrigin;
       }
@@ -1017,7 +1161,7 @@ export function apply(ctx) {
       }
 
       // Inject DSH auth cookie only after bridge authentication succeeds
-      const cookieInfo = mintDshCookie(targetDshPort);
+      const cookieInfo = mintDshCookie(targetDshPort, authorityHost, targetIsHttps);
       const sanitizedCookie = stripBridgeAndDshCookies(clientReqHeaders.cookie || "");
       if (cookieInfo) {
         clientReqHeaders.cookie = sanitizedCookie ? `${sanitizedCookie}; ${cookieInfo.header}` : cookieInfo.header;
@@ -1028,7 +1172,7 @@ export function apply(ctx) {
       }
 
       const proxyReq = httpRequest({
-        hostname: "127.0.0.1",
+        hostname: connectHost,
         port: targetDshPort,
         path: req.url,
         method: req.method,
@@ -1059,6 +1203,9 @@ export function apply(ctx) {
 
       req.on("error", () => {
         proxyReq.destroy();
+      });
+      res.on("close", () => {
+        if (!res.writableEnded) proxyReq.destroy();
       });
 
       req.pipe(proxyReq);
@@ -1097,10 +1244,10 @@ export function apply(ctx) {
       }
 
       clearAuthFailures(clientKey);
-      const cookieInfo = mintDshCookie(targetDshPort);
-      const localOrigin = `http://127.0.0.1:${targetDshPort}`;
+      const cookieInfo = mintDshCookie(targetDshPort, authorityHost, targetIsHttps);
+      const localOrigin = `${scheme}://${authorityHost}:${targetDshPort}`;
 
-      const proxySocket = netConnect(targetDshPort, "127.0.0.1", () => {
+      const proxySocket = netConnect(targetDshPort, connectHost, () => {
         proxySocket.write(`${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`);
         let cookieWritten = false;
         for (let i = 0; i < req.rawHeaders.length; i += 2) {
@@ -1112,7 +1259,7 @@ export function apply(ctx) {
           } else if (lk === "authorization" && auth.tokenSource === "bearer") {
             continue;
           } else if (lk === "host") {
-            proxySocket.write(`Host: 127.0.0.1:${targetDshPort}\r\n`);
+            proxySocket.write(`Host: ${authorityHost}:${targetDshPort}\r\n`);
           } else if (lk === "origin") {
             proxySocket.write(`Origin: ${localOrigin}\r\n`);
           } else if (lk === "referer") {
@@ -1149,25 +1296,27 @@ export function apply(ctx) {
       });
 
       proxySocket.on("error", () => clientSocket.destroy());
+      proxySocket.on("close", () => clientSocket.destroy());
       clientSocket.on("error", () => proxySocket.destroy());
+      clientSocket.on("close", () => proxySocket.destroy());
     });
 
-    await new Promise((resolve) => {
+    return await new Promise((resolve) => {
       let settled = false;
-      const finish = () => {
+      const finish = (ok) => {
         if (settled) return;
         settled = true;
-        resolve();
+        resolve(ok);
       };
       const srv = bridgeServer;
       const onListenError = (err) => {
         console.error(`[dsh-cloud-tunnel] Bridge server error on ${listenHost}:${localPort}:`, err.message);
-        lastError = `本地网桥端口 ${listenHost}:${localPort} 启动失败: ${err.message}`;
+        bridgeError = `本地网桥端口 ${listenHost}:${localPort} 启动失败: ${err.message}`;
         currentBridgePort = null;
         currentListenHost = null;
         if (bridgeServer === srv) bridgeServer = null;
         try { srv.close(); } catch (_) {}
-        finish();
+        finish(false);
       };
       srv.once("error", onListenError);
       srv.listen(localPort, listenHost, () => {
@@ -1175,10 +1324,11 @@ export function apply(ctx) {
         srv.on("error", (err) => {
           console.error(`[dsh-cloud-tunnel] Bridge runtime error:`, err.message);
         });
+        bridgeError = null;
         currentBridgePort = localPort;
         currentListenHost = listenHost;
-        console.log(`[dsh-cloud-tunnel] Local bridge active on ${listenHost}:${localPort} -> 127.0.0.1:${targetDshPort}`);
-        finish();
+        console.log(`[dsh-cloud-tunnel] Local bridge active on ${listenHost}:${localPort} -> ${connectHost}:${targetDshPort}`);
+        finish(true);
       });
     });
   }
@@ -1186,7 +1336,9 @@ export function apply(ctx) {
   // Register API routes into DSH internal Web Server
   ctx.inject(["webServer"], (webCtx) => {
     const dshPort = webCtx.webServer.port;
-    console.log(`[dsh-cloud-tunnel] DSH internal webServer port detected: ${dshPort}`);
+    const dshHost = webCtx.webServer.host || "127.0.0.1";
+    const dshIsHttps = webCtx.webServer.protocol === "https:";
+    console.log(`[dsh-cloud-tunnel] DSH internal webServer detected: ${dshIsHttps ? "https" : "http"}://${dshHost}:${dshPort}`);
 
     const routeDisposers = [];
     webCtx.effect(() => () => {
@@ -1196,8 +1348,88 @@ export function apply(ctx) {
       }
     }, "dsh-cloud-tunnel: routes");
 
+    function guardApiRequest(req, res) {
+      const connection = webCtx.get("connection");
+      if (connection && typeof connection.admit === "function") {
+        const admission = connection.admit(req);
+        if (admission && "rejection" in admission) {
+          res.writeHead(admission.rejection, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+          res.end(JSON.stringify({ error: admission.rejection === 401 ? "Unauthorized" : "Forbidden" }));
+          return false;
+        }
+        return true;
+      }
+      const sfs = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
+      if (sfs === "cross-site") {
+        res.writeHead(403, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ error: "Cross-site request blocked" }));
+        return false;
+      }
+      const parsedHost = parseHostHeader(req.headers.host);
+      const loopbackHosts = new Set(["127.0.0.1", "localhost", "::1", "[::1]", resolveDshConnectHost(dshHost).toLowerCase()]);
+      if (!parsedHost || !loopbackHosts.has(parsedHost.hostname)) {
+        res.writeHead(403, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ error: "Forbidden host" }));
+        return false;
+      }
+      if (req.headers.origin !== undefined) {
+        try {
+          const originUrl = new URL(String(req.headers.origin));
+          if (originUrl.host.toLowerCase() !== parsedHost.host) {
+            res.writeHead(403, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+            res.end(JSON.stringify({ error: "Origin mismatch" }));
+            return false;
+          }
+        } catch {
+          res.writeHead(403, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+          res.end(JSON.stringify({ error: "Malformed Origin" }));
+          return false;
+        }
+      }
+      return true;
+    }
+
+    function sendJson(res, statusCode, payload) {
+      res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(payload));
+    }
+
+    function readJsonBody(req, res, maxBytes = 65536) {
+      return new Promise((resolve) => {
+        let body = "";
+        let tooLarge = false;
+        req.on("data", (chunk) => {
+          body += chunk;
+          if (body.length > maxBytes) {
+            tooLarge = true;
+            req.destroy();
+          }
+        });
+        req.on("end", () => {
+          if (tooLarge) {
+            if (!res.headersSent) sendJson(res, 413, { error: "Payload too large" });
+            resolve(null);
+            return;
+          }
+          try {
+            resolve(JSON.parse(body || "{}"));
+          } catch (e) {
+            sendJson(res, 400, { error: `JSON 解析失败: ${e.message}` });
+            resolve(null);
+          }
+        });
+        req.on("error", () => resolve(null));
+      });
+    }
+
     const registerRoute = (route) => {
-      routeDisposers.push(webCtx.webServer.register(route));
+      routeDisposers.push(webCtx.webServer.register({
+        ...route,
+        handler: (req, res) => {
+          if (!guardApiRequest(req, res)) return;
+          return route.handler(req, res);
+        }
+      }));
     };
 
     // API: GET Status
@@ -1205,10 +1437,11 @@ export function apply(ctx) {
       kind: "exact",
       path: "/api/cloud-tunnel/status",
       handler: (req, res) => {
-        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(JSON.stringify({
+        sendJson(res, 200, {
           status: sshStatus,
           lastError,
+          bridgeActive: isBridgeActive(),
+          bridgeError,
           hostName: hostname(),
           lanIps: getLanIps(),
           dshPort,
@@ -1228,7 +1461,7 @@ export function apply(ctx) {
             autoStart: config.autoStart,
             lanDirectEnabled: Boolean(config.lanDirectEnabled)
           }
-        }));
+        });
       }
     });
 
@@ -1236,64 +1469,90 @@ export function apply(ctx) {
     registerRoute({
       kind: "exact",
       path: "/api/cloud-tunnel/config",
-      handler: (req, res) => {
+      handler: async (req, res) => {
         if (req.method !== "POST") {
           res.writeHead(405).end();
           return;
         }
-        let body = "";
-        let tooLarge = false;
-        req.on("data", (chunk) => {
-          body += chunk;
-          if (body.length > 65536) {
-            tooLarge = true;
-            req.destroy();
-          }
+        const updated = await readJsonBody(req, res, 65536);
+        if (!updated) return;
+
+        const parsePort = (v, fallback) => {
+          const n = Number(v);
+          return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
+        };
+        const nextConfig = {
+          ...config,
+          ...updated,
+          serverHost: typeof updated.serverHost === "string" ? updated.serverHost.trim() : config.serverHost,
+          serverUser: typeof updated.serverUser === "string" ? (updated.serverUser.trim() || "root") : config.serverUser,
+          keyPath: typeof updated.keyPath === "string" ? updated.keyPath.trim() : config.keyPath,
+          publicUrl: typeof updated.publicUrl === "string" ? updated.publicUrl.trim() : config.publicUrl,
+          serverPort: parsePort(updated.serverPort, config.serverPort || 22),
+          remotePort: parsePort(updated.remotePort, config.remotePort || 58001),
+          localPort: parsePort(updated.localPort, config.localPort || 58000),
+          lanDirectEnabled: updated.lanDirectEnabled !== undefined
+            ? Boolean(updated.lanDirectEnabled)
+            : Boolean(config.lanDirectEnabled),
+          bridgeToken: config.bridgeToken
+        };
+        if (nextConfig.authType === "password" && !updated.password && config.password) {
+          nextConfig.password = config.password;
+        }
+        if (nextConfig.authType === "key" && updated.clearPassword) {
+          nextConfig.password = "";
+        }
+        delete nextConfig.hasPassword;
+        delete nextConfig.clearPassword;
+
+        if (nextConfig.enabled && !nextConfig.serverHost) {
+          sendJson(res, 400, { error: "请填写云服务器 IP / 域名后再开启云端中转" });
+          return;
+        }
+
+        config = nextConfig;
+        saveConfig(config);
+        const bridgeOk = await ensureBridge(dshPort, dshHost, dshIsHttps);
+        reconnectAttempts = 0;
+        if (config.enabled) {
+          startSsh();
+        } else {
+          await stopSsh(true);
+        }
+        sendJson(res, 200, {
+          success: bridgeOk,
+          status: sshStatus,
+          bridgeActive: isBridgeActive(),
+          bridgeError,
+          error: bridgeOk ? undefined : bridgeError
         });
-        req.on("end", async () => {
-          if (tooLarge) {
-            if (!res.headersSent) res.writeHead(413).end();
-            return;
-          }
-          try {
-            const updated = JSON.parse(body || "{}");
-            const parsePort = (v, fallback) => {
-              const n = Number(v);
-              return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
-            };
-            const nextConfig = {
-              ...config,
-              ...updated,
-              serverPort: parsePort(updated.serverPort, config.serverPort || 22),
-              remotePort: parsePort(updated.remotePort, config.remotePort || 58001),
-              localPort: parsePort(updated.localPort, config.localPort || 58000),
-              lanDirectEnabled: updated.lanDirectEnabled !== undefined
-                ? Boolean(updated.lanDirectEnabled)
-                : Boolean(config.lanDirectEnabled),
-              bridgeToken: config.bridgeToken
-            };
-            if (nextConfig.authType === "password" && !updated.password && config.password) {
-              nextConfig.password = config.password;
-            }
-            if (nextConfig.authType === "key" && updated.clearPassword) {
-              nextConfig.password = "";
-            }
-            delete nextConfig.hasPassword;
-            delete nextConfig.clearPassword;
-            config = nextConfig;
-            saveConfig(config);
-            await ensureBridge(dshPort);
-            if (config.enabled) {
-              startSsh();
-            } else {
-              await stopSsh(true);
-            }
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ success: true, status: sshStatus }));
-          } catch (e) {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: e.message }));
-          }
+      }
+    });
+
+    // API: POST Toggle LAN Direct independently (without disturbing SSH or unsaved server form)
+    registerRoute({
+      kind: "exact",
+      path: "/api/cloud-tunnel/lan-toggle",
+      handler: async (req, res) => {
+        if (req.method !== "POST") {
+          res.writeHead(405).end();
+          return;
+        }
+        const updated = await readJsonBody(req, res, 4096);
+        if (!updated) return;
+        if (typeof updated.lanDirectEnabled !== "boolean") {
+          sendJson(res, 400, { error: "lanDirectEnabled must be a boolean" });
+          return;
+        }
+        config.lanDirectEnabled = updated.lanDirectEnabled;
+        saveConfig(config);
+        const bridgeOk = await ensureBridge(dshPort, dshHost, dshIsHttps);
+        sendJson(res, bridgeOk ? 200 : 500, {
+          success: bridgeOk,
+          lanDirectEnabled: config.lanDirectEnabled,
+          bridgeActive: isBridgeActive(),
+          bridgeError,
+          error: bridgeOk ? undefined : bridgeError
         });
       }
     });
@@ -1318,16 +1577,21 @@ export function apply(ctx) {
     registerRoute({
       kind: "exact",
       path: "/api/cloud-tunnel/reconnect",
-      handler: (req, res) => {
+      handler: async (req, res) => {
         if (req.method !== "POST") {
           res.writeHead(405).end();
           return;
         }
+        if (!config.serverHost || !config.serverHost.trim()) {
+          sendJson(res, 400, { error: "请先填写云服务器 IP / 域名并保存配置", needConfig: true });
+          return;
+        }
         config.enabled = true;
         saveConfig(config);
-        ensureBridge(dshPort).then(() => startSsh());
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ success: true, status: "connecting" }));
+        reconnectAttempts = 0;
+        await ensureBridge(dshPort, dshHost, dshIsHttps);
+        startSsh();
+        sendJson(res, 200, { success: true, status: sshStatus });
       }
     });
 
@@ -1335,47 +1599,38 @@ export function apply(ctx) {
     registerRoute({
       kind: "exact",
       path: "/api/cloud-tunnel/toggle",
-      handler: (req, res) => {
+      handler: async (req, res) => {
         if (req.method !== "POST") {
           res.writeHead(405).end();
           return;
         }
-        let body = "";
-        let tooLarge = false;
-        req.on("data", (chunk) => {
-          body += chunk;
-          if (body.length > 4096) {
-            tooLarge = true;
-            req.destroy();
-          }
-        });
-        req.on("end", async () => {
-          if (tooLarge) {
-            if (!res.headersSent) res.writeHead(413).end();
-            return;
-          }
-          try {
-            const updated = JSON.parse(body || "{}");
-            if (typeof updated.enabled !== "boolean") {
-              res.writeHead(400, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ error: "enabled must be a boolean" }));
-              return;
-            }
-            // Execute the target shown to the user instead of blindly flipping a stale config value.
-            config.enabled = updated.enabled;
-            saveConfig(config);
-            if (config.enabled) {
-              await startSsh();
-            } else {
-              await stopSsh(true);
-            }
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ enabled: config.enabled, status: sshStatus }));
-          } catch (e) {
-            res.writeHead(400, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: e.message }));
-          }
-        });
+        const updated = await readJsonBody(req, res, 4096);
+        if (!updated) return;
+        if (typeof updated.enabled !== "boolean") {
+          sendJson(res, 400, { error: "enabled must be a boolean" });
+          return;
+        }
+        if (updated.enabled && (!config.serverHost || !config.serverHost.trim())) {
+          config.enabled = false;
+          saveConfig(config);
+          sendJson(res, 400, {
+            error: "请先填写云服务器 IP / 域名并保存配置",
+            needConfig: true,
+            enabled: false,
+            status: "disconnected"
+          });
+          return;
+        }
+        config.enabled = updated.enabled;
+        saveConfig(config);
+        reconnectAttempts = 0;
+        if (config.enabled) {
+          await ensureBridge(dshPort, dshHost, dshIsHttps);
+          startSsh();
+        } else {
+          await stopSsh(true);
+        }
+        sendJson(res, 200, { enabled: config.enabled, status: sshStatus });
       }
     });
 
@@ -1522,8 +1777,13 @@ echo "=========================================================="
       }
     });
 
-    ensureBridge(dshPort).then(() => {
-      if (!isDisposing && config.autoStart && config.enabled) {
+    ensureBridge(dshPort, dshHost, dshIsHttps).then((bridgeOk) => {
+      if (!isDisposing && config.enabled && (!config.serverHost || !config.serverHost.trim())) {
+        config.enabled = false;
+        saveConfig(config);
+        return;
+      }
+      if (!isDisposing && bridgeOk && config.autoStart && config.enabled) {
         startSsh();
       }
     });

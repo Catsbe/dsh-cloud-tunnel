@@ -375,6 +375,7 @@ window.__ModuleLoader__.load({
       var [showToken, setShowToken] = React.useState(false);
       var [rotating, setRotating] = React.useState(false);
       var [toggling, setToggling] = React.useState(false);
+      var [lanToggling, setLanToggling] = React.useState(false);
       var [requestError, setRequestError] = React.useState("");
       var [showServerForm, setShowServerForm] = React.useState(false);
 
@@ -392,9 +393,10 @@ window.__ModuleLoader__.load({
               initializedRef.current = true;
             }
             setLoading(false);
+            return d;
           })
           .catch(() => {
-            setData(prev => Object.assign({}, prev || {}, { status: "unknown" }));
+            setData(prev => prev ? Object.assign({}, prev, { status: "unknown" }) : { status: "unknown" });
             setRequestError("无法获取隧道实时状态，请检查本地服务连接");
             setLoading(false);
           });
@@ -406,27 +408,82 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer);
       }, []);
 
+      React.useEffect(() => {
+        var onKeyDown = (e) => {
+          if (e.key === "Escape") onClose();
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+      }, [onClose]);
+
+      function readJsonOrError(r) {
+        return r.json().catch(() => ({})).then(body => {
+          if (!r.ok) {
+            var err = new Error((body && body.error) || ("HTTP " + r.status));
+            err.payload = body;
+            throw err;
+          }
+          return body;
+        });
+      }
+
       function handleSave(overrideFields) {
+        if (saving) return;
+        var currentEnabled = Boolean(data && data.config && data.config.enabled);
+        var merged = Object.assign({}, form, { enabled: currentEnabled }, overrideFields || {});
+        if (merged.enabled && (!merged.serverHost || !String(merged.serverHost).trim())) {
+          setShowServerForm(true);
+          setRequestError("请先填写云服务器 IP / 域名，再保存并连接");
+          return;
+        }
         setSaving(true);
-        var merged = Object.assign({}, form, overrideFields || {});
+        setRequestError("");
         var payload = Object.assign({}, merged, {
+          serverHost: String(merged.serverHost || "").trim(),
+          serverUser: String(merged.serverUser || "root").trim() || "root",
+          keyPath: String(merged.keyPath || "").trim(),
+          publicUrl: String(merged.publicUrl || "").trim(),
           serverPort: Number(merged.serverPort) || 22,
           remotePort: Number(merged.remotePort) || 58001,
           localPort: Number(merged.localPort) || 58000,
-          lanDirectEnabled: Boolean(merged.lanDirectEnabled)
+          lanDirectEnabled: data && data.config && data.config.lanDirectEnabled !== undefined
+            ? Boolean(data.config.lanDirectEnabled)
+            : true
         });
         fetch("/api/cloud-tunnel/config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
         })
-          .then(r => r.json())
+          .then(readJsonOrError)
+          .then(res => {
+            if (res && res.error) setRequestError(res.error);
+            return fetchStatus(true);
+          })
           .then(() => {
-            setSaving(false);
-            fetchStatus(true);
             setTimeout(() => fetchStatus(false), 1200);
           })
-          .catch(() => setSaving(false));
+          .catch(err => setRequestError("保存配置失败：" + (err.message || "网络错误")))
+          .finally(() => setSaving(false));
+      }
+
+      function handleLanToggle() {
+        if (lanToggling || loading) return;
+        var currentLan = data && data.config && data.config.lanDirectEnabled !== undefined
+          ? Boolean(data.config.lanDirectEnabled)
+          : true;
+        var nextVal = !currentLan;
+        setLanToggling(true);
+        setRequestError("");
+        fetch("/api/cloud-tunnel/lan-toggle", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ lanDirectEnabled: nextVal })
+        })
+          .then(readJsonOrError)
+          .then(() => fetchStatus(false))
+          .catch(err => setRequestError("切换局域网服务失败：" + (err.message || "网络错误")))
+          .finally(() => setLanToggling(false));
       }
 
       function handleRotateToken() {
@@ -434,36 +491,44 @@ window.__ModuleLoader__.load({
           return;
         }
         setRotating(true);
+        setRequestError("");
         fetch("/api/cloud-tunnel/rotate-token", { method: "POST" })
-          .then(r => r.json())
+          .then(readJsonOrError)
           .then(d => {
-            setRotating(false);
             if (d && d.bridgeToken) {
               setData(prev => prev ? Object.assign({}, prev, { bridgeToken: d.bridgeToken }) : prev);
             }
-            fetchStatus(false);
+            return fetchStatus(false);
           })
-          .catch(() => setRotating(false));
+          .catch(err => setRequestError("重置令牌失败：" + (err.message || "网络错误")))
+          .finally(() => setRotating(false));
       }
 
       function handleReconnect() {
+        if (saving) return;
         setSaving(true);
-        setForm(prev => Object.assign({}, prev, { enabled: true }));
+        setRequestError("");
         fetch("/api/cloud-tunnel/reconnect", { method: "POST" })
-          .then(r => r.json())
+          .then(readJsonOrError)
+          .then(() => fetchStatus(false))
           .then(() => {
-            setSaving(false);
-            fetchStatus(false);
             setTimeout(() => fetchStatus(false), 1500);
           })
-          .catch(() => setSaving(false));
+          .catch(err => {
+            if (err && err.payload && err.payload.needConfig) setShowServerForm(true);
+            setRequestError("重连失败：" + (err.message || "网络错误"));
+          })
+          .finally(() => setSaving(false));
       }
 
       function handleToggle() {
-        if (toggling) return;
+        if (toggling || loading) return;
         var currentStatus = data && data.status;
         if (["connected", "connecting", "disconnected", "error"].indexOf(currentStatus) < 0) return;
-        var nextEnabled = currentStatus !== "connected" && currentStatus !== "connecting";
+        var isCurrentlyActive = Boolean(data && data.config && data.config.enabled)
+          || currentStatus === "connected"
+          || currentStatus === "connecting";
+        var nextEnabled = !isCurrentlyActive;
         setToggling(true);
         setRequestError("");
         fetch("/api/cloud-tunnel/toggle", {
@@ -471,22 +536,41 @@ window.__ModuleLoader__.load({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ enabled: nextEnabled })
         })
-          .then(r => {
-            if (!r.ok) throw new Error("HTTP " + r.status);
-            return r.json();
+          .then(readJsonOrError)
+          .then(() => fetchStatus(false))
+          .catch(err => {
+            if (err && err.payload && err.payload.needConfig) setShowServerForm(true);
+            setRequestError("切换隧道失败：" + (err.message || "网络错误"));
           })
-          .then(d => {
-            setForm(prev => Object.assign({}, prev, { enabled: Boolean(d && d.enabled) }));
-            return fetchStatus(false);
-          })
-          .catch(err => setRequestError("切换隧道失败：" + (err.message || "网络错误")))
           .finally(() => setToggling(false));
       }
 
+      function fallbackCopy(text, onDone) {
+        try {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+          onDone();
+        } catch (err) {
+          setRequestError("复制失败，请手动复制");
+        }
+      }
+
       function copyText(text, label) {
-        navigator.clipboard.writeText(text);
-        setCopied(label);
-        setTimeout(() => setCopied(""), 2000);
+        var onDone = () => {
+          setCopied(label);
+          setTimeout(() => setCopied(""), 2000);
+        };
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(text).then(onDone).catch(() => fallbackCopy(text, onDone));
+        } else {
+          fallbackCopy(text, onDone);
+        }
       }
 
       function loadScript() {
@@ -494,24 +578,47 @@ window.__ModuleLoader__.load({
           setShowScript(!showScript);
           return;
         }
+        setRequestError("");
         fetch("/api/cloud-tunnel/server-script")
-          .then(r => r.text())
+          .then(r => {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.text();
+          })
           .then(txt => {
             setServerScript(txt);
             setShowScript(true);
-          });
+          })
+          .catch(err => setRequestError("获取配置脚本失败：" + (err.message || "网络错误")));
       }
 
       var status = data && data.status ? data.status : "unknown";
-      var lastError = requestError || (data && data.lastError ? data.lastError : "");
+      var bridgeActive = Boolean(data && data.bridgeActive);
+      var bridgeError = data && data.bridgeError ? data.bridgeError : "";
+      var lastError = requestError || bridgeError || (data && data.lastError && status !== "connected" ? data.lastError : "");
       var lanIps = (data && data.lanIps && data.lanIps.length) ? data.lanIps : ["127.0.0.1"];
       var lanIp = lanIps[0];
-      var localPort = form.localPort || 58000;
-      var lanDirectEnabled = Boolean(form.lanDirectEnabled);
-      var cloudTunnelButtonText = toggling ? "处理中..." : status === "connecting" ? "连接中..." : status === "connected" ? "已开启" : status === "unknown" ? "状态未知" : "已关闭";
-      var cloudTunnelButtonColor = status === "connected" ? "#10b981" : status === "connecting" ? "#f59e0b" : status === "error" ? "#ef4444" : "#475569";
+      var liveConfig = (data && data.config) ? data.config : {};
+      var localPort = form.localPort || liveConfig.localPort || 58000;
+      var lanDirectEnabled = liveConfig.lanDirectEnabled !== undefined ? Boolean(liveConfig.lanDirectEnabled) : true;
+      var cloudEnabled = Boolean(liveConfig.enabled);
+      var wanUrl = form.publicUrl !== undefined ? form.publicUrl : (liveConfig.publicUrl || "");
+      var cloudTunnelButtonText = toggling
+        ? "处理中..."
+        : status === "connecting"
+          ? "连接中 (取消)"
+          : status === "connected"
+            ? "已开启 (关闭)"
+            : (cloudEnabled && status === "error")
+              ? "关闭中转"
+              : "开启中转";
+      var cloudTunnelButtonColor = status === "connected"
+        ? "#10b981"
+        : status === "connecting"
+          ? "#f59e0b"
+          : (cloudEnabled && status === "error")
+            ? "#ef4444"
+            : "#2563eb";
       var lanUrl = "http://" + lanIp + ":" + localPort + "/";
-      var wanUrl = form.publicUrl || "";
       var bridgeToken = (data && data.bridgeToken) ? data.bridgeToken : "";
       var pairingCode = "";
       try {
@@ -530,8 +637,30 @@ window.__ModuleLoader__.load({
       } catch (_) {}
       var qrDataUri = pairingCode ? encodeQrSvgDataUri(pairingCode) : "";
 
-      var statusColor = status === "connected" ? "#10b981" : status === "connecting" ? "#f59e0b" : status === "error" ? "#ef4444" : status === "unknown" ? "#64748b" : (lanDirectEnabled ? "#38bdf8" : "#64748b");
-      var statusText = status === "connected" ? "云端隧道已连通" : status === "connecting" ? "正在连接..." : status === "error" ? "连接异常" : status === "unknown" ? "状态未知" : (lanDirectEnabled ? "同 Wi-Fi 直连已就绪" : "未开启远程");
+      var statusColor = loading && !data
+        ? "#94a3b8"
+        : status === "connected"
+          ? "#10b981"
+          : status === "connecting"
+            ? "#f59e0b"
+            : (status === "error" || bridgeError)
+              ? "#ef4444"
+              : status === "unknown"
+                ? "#64748b"
+                : (lanDirectEnabled ? (bridgeActive ? "#38bdf8" : "#f59e0b") : "#64748b");
+      var statusText = loading && !data
+        ? "正在读取状态..."
+        : status === "connected"
+          ? "云端隧道已连通"
+          : status === "connecting"
+            ? "正在连接云服务器..."
+            : status === "error"
+              ? "云端连接异常"
+              : bridgeError
+                ? "本地网桥异常"
+                : status === "unknown"
+                  ? "状态未知"
+                  : (lanDirectEnabled ? (bridgeActive ? "局域网直连已就绪" : "局域网网桥启动中") : "未开启远程");
 
       return React.createElement("div", {
         style: {
@@ -705,13 +834,10 @@ window.__ModuleLoader__.load({
                 ]),
                 React.createElement("button", {
                   key: "lan-tgl-btn",
-                  onClick: () => {
-                    var nextVal = !lanDirectEnabled;
-                    setForm(Object.assign({}, form, { lanDirectEnabled: nextVal }));
-                    handleSave({ lanDirectEnabled: nextVal });
-                  },
+                  onClick: handleLanToggle,
+                  disabled: lanToggling,
                   style: {
-                    background: lanDirectEnabled ? "#10b981" : "#475569",
+                    background: lanDirectEnabled ? (bridgeActive ? "#10b981" : "#f59e0b") : "#475569",
                     color: "#fff",
                     border: "none",
                     borderRadius: "20px",
@@ -719,9 +845,10 @@ window.__ModuleLoader__.load({
                     fontSize: "12px",
                     fontWeight: "600",
                     whiteSpace: "nowrap",
-                    cursor: "pointer"
+                    cursor: lanToggling ? "not-allowed" : "pointer",
+                    opacity: lanToggling ? 0.7 : 1
                   }
-                }, lanDirectEnabled ? "已开启" : "已关闭")
+                }, lanToggling ? "处理中..." : (lanDirectEnabled ? "已开启" : "已关闭"))
               ]),
 
               // Mode 2: Cloud Server Relay
@@ -888,7 +1015,7 @@ window.__ModuleLoader__.load({
               React.createElement("div", { key: "acts", style: { display: "flex", gap: "8px", marginTop: "8px" } }, [
                 React.createElement("button", {
                   key: "save",
-                  onClick: () => handleSave(),
+                  onClick: () => handleSave({ enabled: true }),
                   disabled: saving,
                   style: {
                     flex: 1,
@@ -901,7 +1028,7 @@ window.__ModuleLoader__.load({
                     fontWeight: "600",
                     cursor: "pointer"
                   }
-                }, saving ? "保存中..." : "保存并连接"),
+                }, saving ? "处理中..." : "保存并连接"),
                 React.createElement("button", {
                   key: "reconn",
                   onClick: handleReconnect,
@@ -953,31 +1080,80 @@ window.__ModuleLoader__.load({
       ]);
     }
 
+    function useTunnelSummary() {
+      var [summary, setSummary] = React.useState({
+        status: "disconnected",
+        lanDirectEnabled: true,
+        bridgeActive: false,
+        hasError: false,
+        lanIp: "",
+        localPort: 58000
+      });
+
+      React.useEffect(() => {
+        var mounted = true;
+        var fn = () => {
+          fetch("/api/cloud-tunnel/status")
+            .then(r => {
+              if (!r.ok) throw new Error("HTTP " + r.status);
+              return r.json();
+            })
+            .then(d => {
+              if (!mounted || !d) return;
+              var cfg = d.config || {};
+              setSummary({
+                status: d.status || "disconnected",
+                lanDirectEnabled: cfg.lanDirectEnabled !== undefined ? Boolean(cfg.lanDirectEnabled) : true,
+                bridgeActive: Boolean(d.bridgeActive),
+                hasError: Boolean(d.bridgeError || (d.status === "error")),
+                lanIp: (d.lanIps && d.lanIps[0]) ? d.lanIps[0] : "",
+                localPort: cfg.localPort || 58000
+              });
+            })
+            .catch(() => {
+              if (!mounted) return;
+              setSummary(prev => Object.assign({}, prev, { status: "disconnected" }));
+            });
+        };
+        fn();
+        var timer = setInterval(fn, 5000);
+        return () => {
+          mounted = false;
+          clearInterval(timer);
+        };
+      }, []);
+
+      return summary;
+    }
+
+    function getSummaryDisplay(summary) {
+      if (summary.status === "connected") {
+        return { color: "#10b981", label: "云端隧道已连通" };
+      }
+      if (summary.status === "connecting") {
+        return { color: "#f59e0b", label: "正在连接云服务器..." };
+      }
+      if (summary.hasError) {
+        return { color: "#ef4444", label: "远程连接异常（点击查看）" };
+      }
+      if (summary.lanDirectEnabled && summary.bridgeActive) {
+        return { color: "#38bdf8", label: "局域网直连已就绪" };
+      }
+      return { color: "#64748b", label: "未开启远程访问" };
+    }
+
     function SidebarButton(props) {
       var wide = Boolean(props && props.wide);
       var [isOpen, setIsOpen] = React.useState(false);
-      var [status, setStatus] = React.useState("connecting");
-
-      React.useEffect(() => {
-        var fn = () => {
-          fetch("/api/cloud-tunnel/status")
-            .then(r => r.json())
-            .then(d => setStatus(d.status || "disconnected"))
-            .catch(() => setStatus("disconnected"));
-        };
-        fn();
-        var timer = setInterval(fn, 6000);
-        return () => clearInterval(timer);
-      }, []);
-
-      var dotColor = status === "connected" ? "#10b981" : status === "connecting" ? "#f59e0b" : status === "error" ? "#ef4444" : "#64748b";
+      var summary = useTunnelSummary();
+      var disp = getSummaryDisplay(summary);
 
       return React.createElement(React.Fragment, null, [
         React.createElement("button", {
           key: "btn",
           type: "button",
           onClick: () => setIsOpen(true),
-          title: "云服务器远程穿透",
+          title: "手机远程连接：" + disp.label,
           style: {
             background: "transparent",
             border: "none",
@@ -1018,13 +1194,66 @@ window.__ModuleLoader__.load({
               width: "6px",
               height: "6px",
               borderRadius: "50%",
-              backgroundColor: dotColor
+              backgroundColor: disp.color
             }
           }),
           wide ? React.createElement("span", {
             key: "lbl",
             style: { marginLeft: "8px", fontSize: "13px" }
-          }, "云端穿透") : null
+          }, "远程穿透") : null
+        ]),
+        isOpen ? React.createElement(CloudTunnelModal, {
+          key: "modal",
+          onClose: () => setIsOpen(false)
+        }) : null
+      ]);
+    }
+
+    function SettingsSectionPanel() {
+      var [isOpen, setIsOpen] = React.useState(false);
+      var summary = useTunnelSummary();
+      var disp = getSummaryDisplay(summary);
+
+      return React.createElement("div", {
+        style: {
+          display: "flex",
+          flexDirection: "column",
+          gap: "12px",
+          padding: "16px",
+          borderRadius: "10px",
+          border: "1px solid rgba(148, 163, 184, 0.25)",
+          background: "rgba(148, 163, 184, 0.06)"
+        }
+      }, [
+        React.createElement("div", {
+          key: "top",
+          style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }
+        }, [
+          React.createElement("div", { key: "info", style: { display: "flex", flexDirection: "column", gap: "4px" } }, [
+            React.createElement("div", { key: "title", style: { display: "flex", alignItems: "center", gap: "8px", fontSize: "14px", fontWeight: "600" } }, [
+              React.createElement("span", { key: "dot", style: { width: "8px", height: "8px", borderRadius: "50%", backgroundColor: disp.color } }),
+              React.createElement("span", { key: "txt" }, disp.label)
+            ]),
+            React.createElement("div", { key: "sub", style: { fontSize: "12px", opacity: 0.78 } },
+              summary.lanDirectEnabled && summary.lanIp
+                ? ("局域网地址：http://" + summary.lanIp + ":" + summary.localPort + "/")
+                : "打开控制面板即可查看手机扫码绑定二维码、切换局域网直连或配置云服务器中转")
+          ]),
+          React.createElement("button", {
+            key: "open",
+            type: "button",
+            onClick: () => setIsOpen(true),
+            style: {
+              background: "#2563eb",
+              color: "#fff",
+              border: "none",
+              borderRadius: "8px",
+              padding: "8px 14px",
+              fontSize: "13px",
+              fontWeight: "600",
+              cursor: "pointer"
+            }
+          }, "打开远程连接面板")
         ]),
         isOpen ? React.createElement(CloudTunnelModal, {
           key: "modal",
@@ -1055,7 +1284,7 @@ window.__ModuleLoader__.load({
             id: "cloud-tunnel",
             order: 96,
             label: () => "云端远程穿透"
-          }, () => React.createElement(SidebarButton, { wide: true }));
+          }, SettingsSectionPanel);
         });
       } catch (err) {
         console.warn("[dsh-cloud-tunnel] settings section registration failed:", err);

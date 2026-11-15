@@ -82,3 +82,20 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
 ## 📱 Android 端构建
 
 进入 `android_source_code/` 目录查看 [android_source_code/README.md](android_source_code/README.md)，按说明配置环境或直接运行 `.\build_apk.ps1` 编译安装包。
+
+---
+
+## 📝 更新日志
+
+### v1.3.0
+
+- **默认开启局域网直连**：新配置 `lanDirectEnabled` 默认 `true`，已有配置缺少该字段时同样视为开启，同一 Wi-Fi 下扫码即可使用。
+- **修复「需要点击两次才能开启云端中转」**：控制面板的「保存并连接」现在会一次性保存配置并启动 SSH 隧道；开关状态以运行时 `config.enabled` 为准，避免连接中/重试状态下反向切换。
+- **真实 SSH 端口转发确认**：通过 OpenSSH `DEBUG1` 日志中的 `remote forward success` 判定连通，替代原先 3.5 秒盲等；15 秒未完成转发会判定超时并重试，认证脚本只在隧道就绪或退出后清理。
+- **失败退避与防封禁**：认证失败、域名解析失败、主机密钥变更等确定性错误不再自动重试；网络抖动与端口占用采用 5s→10s→20s→40s→60s 指数退避。
+- **孤儿进程清理**：除 PID 文件外，按精确的 `-R 127.0.0.1:<remotePort>:127.0.0.1:<localPort>` 命令行特征清理残留 SSH 进程，避免云服务器端口被长期占用。
+- **本地网桥健壮性**：独立上报 `bridgeActive` / `bridgeError`，网桥端口被占用时不会误报隧道已连通；补充 HTTP/WebSocket 连接关闭时的上游清理。
+- **管理接口鉴权**：`/api/cloud-tunnel/*` 统一走 DSH `connection.admit` 鉴权，并在回退路径校验 Host / Origin / `Sec-Fetch-Site`，防止本地 CSRF 与令牌泄露。
+- **局域网开关独立**：新增 `/api/cloud-tunnel/lan-toggle`，切换局域网直连不再提交整份未保存表单，也不会打断正在运行的云端隧道。
+- **DSH 凭据解析**：支持 `$DSH_HOME`，并优先匹配 `client-connection/browser-session` 的签名密钥，避免误读其他凭据。
+- **设置页体验**：设置中的「云端远程穿透」改为状态摘要卡片，点击打开完整控制面板；支持按 `Esc` 关闭弹窗，并补充复制失败回退与接口错误提示。
