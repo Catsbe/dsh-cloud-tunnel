@@ -44,7 +44,7 @@ export function firstNonLoopbackIpv4() {
   return null;
 }
 
-function startFakeUpstream() {
+function startFakeUpstream(id = "u1") {
   return new Promise((resolve) => {
     const upgrades = [];
     const srv = createServer((req, res) => {
@@ -52,7 +52,7 @@ function startFakeUpstream() {
       req.on("data", (c) => { body += c; });
       req.on("end", () => {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ upstream: true, method: req.method, url: req.url, headers: req.headers, body }));
+        res.end(JSON.stringify({ upstream: true, upstreamId: id, method: req.method, url: req.url, headers: req.headers, body }));
       });
     });
     srv.on("upgrade", (req, socket) => {
@@ -120,15 +120,18 @@ export async function startPlugin(opts = {}) {
     writeFileSync(join(dshHome, "cloud-tunnel-config.json"), JSON.stringify(initialConfig, null, 2), "utf8");
   }
 
-  const upstream = await startFakeUpstream();
+  let upstream = await startFakeUpstream("u1");
+  const oldUpstreams = [];
   const routes = [];
   const disposers = [];
+  let webDisposers = [];
+  let injectCb = null;
   let admitImpl = () => ({});
   const connection = { admit: (req) => admitImpl(req) };
 
-  const webCtx = {
+  const makeWebCtx = (port) => ({
     webServer: {
-      port: upstream.port,
+      port,
       host: "127.0.0.1",
       protocol: "http:",
       register(route) {
@@ -139,11 +142,11 @@ export async function startPlugin(opts = {}) {
         };
       }
     },
-    effect(fn) { const d = fn(); if (typeof d === "function") disposers.push(d); },
+    effect(fn) { const d = fn(); if (typeof d === "function") webDisposers.push(d); },
     get(name) { return name === "connection" ? connection : undefined; }
-  };
+  });
   const ctx = {
-    inject(_deps, cb) { cb(webCtx); },
+    inject(_deps, cb) { injectCb = cb; cb(makeWebCtx(upstream.port)); },
     effect(fn) { const d = fn(); if (typeof d === "function") disposers.push(d); }
   };
 
@@ -158,7 +161,7 @@ export async function startPlugin(opts = {}) {
     dshHome,
     localPort,
     token: TEST_TOKEN,
-    upstream,
+    get upstream() { return upstream; },
     routes,
     adminUrl,
     bridgeUrl: `http://127.0.0.1:${localPort}`,
@@ -180,12 +183,30 @@ export async function startPlugin(opts = {}) {
     async waitForBridge(timeoutMs = 5000) {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        if (await canConnect("127.0.0.1", localPort)) return true;
+        if (await canConnect("127.0.0.1", h.localPort)) return true;
         await sleep(50);
       }
       return false;
     },
+    /**
+     * Simulate DSH restarting its internal webServer on a new random port without reloading the plugin:
+     * the old webServer scope is disposed (routes removed), the old upstream goes away, and the plugin's
+     * inject callback runs again with the new port.
+     */
+    async reinject(newId = "u2") {
+      for (const d of webDisposers.reverse()) { try { await d(); } catch {} }
+      webDisposers = [];
+      const old = upstream;
+      oldUpstreams.push(old);
+      for (const u of old.upgrades) { try { u.socket.destroy(); } catch {} }
+      await new Promise((r) => { old.srv.close(() => r()); if (old.srv.closeAllConnections) old.srv.closeAllConnections(); });
+      upstream = await startFakeUpstream(newId);
+      injectCb(makeWebCtx(upstream.port));
+    },
     async dispose() {
+      for (const d of webDisposers.reverse()) {
+        try { await d(); } catch {}
+      }
       for (const d of disposers.reverse()) {
         try { await d(); } catch {}
       }
