@@ -86,6 +86,31 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
 
 ## 📝 更新日志
 
+### v1.4.0
+
+**不兼容变更（升级前必读）**
+- **移除局域网直连**：本地网桥固定只监听 `127.0.0.1`，手机统一经云服务器 mTLS 隧道访问；配置项 `lanDirectEnabled` 与接口 `/api/cloud-tunnel/lan-toggle` 已删除，旧配置会自动清理。
+- **移除 SSH 密码登录**：只支持私钥；旧配置里的密码会被自动删除。服务器侧改用专用隧道账号 `dshtunnel`（重新运行面板生成的配置脚本后，在面板把服务器用户名改为 `dshtunnel`）。
+- **Android 客户端 4.1.0**：改为单设备、只走公网；签名改为固定的标准调试密钥，首次安装需先卸载旧版并重新扫码配对。
+
+**安全**
+- 管理接口「拿不准就拒绝」：DSH 鉴权服务缺失、返回无法识别的结果或抛异常时一律 503；Host / Origin / 跨站检查始终执行；POST 只接收 `application/json`。
+- 服务器地址与用户名做格式校验，防止被 ssh 当作命令行选项；ssh 使用独立的 `~/.dsh/cloud-tunnel-known_hosts`。
+- 换令牌、改端口、网桥重建时立即断开所有已建立的 WebSocket。
+- 服务器脚本：`umask 077`、证书密码不再出现在命令行参数、自签证书带 subjectAltName、隧道账号只允许转发一个端口并禁止本地转发。
+
+**稳定性**
+- 域名解析失败（开机 / 唤醒时网络未就绪）改为退避重试；网桥端口被占时按 2/4/8/16/30 秒重试；DSH 内部端口变化时网桥自动跟随；孤儿 ssh 清理超时放宽到 10 秒。
+- DSH 登录格式自检：启动时确认 DSH 认可插件签发的登录凭证，不兼容时面板显示红色提示，并会重新读取 DSH 密钥后重试；可手动调用 `POST /api/cloud-tunnel/self-check`。
+- 服务器脚本兼容 Ubuntu 22/24、Debian 12 自带的 Nginx（去掉 `http2 on;`），支持 apt-get / dnf / yum，Nginx 与 sshd 配置校验失败会自动回滚并退出。
+
+**日志**
+- 新增落盘日志 `~/.dsh/logs/dsh-cloud-tunnel.log`（1MB 轮转、保留 3 份、本地时间带时区）：启动版本、网桥与 SSH 状态、自检结果、登录审计（经隧道的请求记录手机真实 IP）；Token、Cookie、密钥自动打码。
+- Android 客户端日志在应用私有目录，菜单「☰ → 导出诊断日志」可导出。
+
+**开发**
+- 新增 `npm test`（Node 自带测试框架，模拟 DSH 运行，无需安装到 DSH）。
+
 ### v1.3.0
 
 - **默认开启局域网直连**：新配置 `lanDirectEnabled` 默认 `true`，已有配置缺少该字段时同样视为开启，同一 Wi-Fi 下扫码即可使用。
