@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- 只走公网 https：禁止明文流量；只信任系统 CA（不信任用户自行安装的 CA）。
+     自签名服务端证书由 App 内的 SHA-256 指纹固定逻辑单独放行。 -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="true">
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
-            <certificates src="user" />
         </trust-anchors>
     </base-config>
 </network-security-config>
