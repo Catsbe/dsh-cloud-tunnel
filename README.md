@@ -64,16 +64,16 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
 ## ☁️ 云服务器部署
 
 在全新 Linux 服务器上，点击插件面板中的 **「📜 配置脚本」** 按钮复制自动生成的初始化脚本并运行，即可完成：
-1. 自动识别包管理器并安装 Nginx 与 OpenSSL（支持 `apt-get` / `dnf` / `yum`，覆盖 Ubuntu / Debian / Alibaba Cloud Linux / RHEL 系）；
+1. 自动识别包管理器并安装 Nginx 与 OpenSSL（支持 `apt-get` / `dnf` / `yum`，覆盖 Ubuntu / Debian / Alibaba Cloud Linux / RHEL 系）；要求 OpenSSH ≥ 7.8、OpenSSL ≥ 1.1.1，CentOS 7 / Ubuntu 18.04 / Alibaba Cloud Linux 2 会在开头直接报错退出；
 2. 生成私有 CA（`/etc/nginx/dsh_mtls/ca.crt`）与手机端证书（`/etc/nginx/dsh_mtls/dsh-client.p12`，密码经 `P12_PASS` 环境变量传递、不出现在命令行参数中，未设置时自动随机生成并在脚本末尾输出）；
-3. 配置 Nginx mTLS 双向校验与 WebSocket 反向代理到 `127.0.0.1:<remotePort>`；写入后先 `nginx -t` 校验，**失败会自动删除刚写入的配置并退出**，不会把坏配置留在 `conf.d` 里导致下次 Nginx 起不来；
+3. 配置 Nginx mTLS 双向校验与 WebSocket 反向代理到 `127.0.0.1:<remotePort>`；`nginx -t` 写入后立即校验，**失败会自动删除刚写入的配置并退出**，不会把坏配置留在 `conf.d` 里导致下次 Nginx 起不来；
 4. 创建专用隧道账号 `dshtunnel`（`nologin`，不可交互登录），其 `authorized_keys` 只允许 `127.0.0.1:<remotePort>` 这一条远程转发并禁止本地转发；脚本优先内置面板所填私钥对应的 `.pub` 公钥，找不到时要求先设置环境变量 `TUNNEL_PUBKEY`（电脑上的 SSH 公钥内容）；
-5. 配置 `sshd` 心跳超时回收（先 `sshd -t` 校验，失败自动撤销本次改动）并尝试放行防火墙端口。
+5. 配置 `sshd` 心跳（`sshd -t` 校验，失败自动撤销）；自动放行 ufw / firewalld 端口；SELinux 为 Enforcing 时自动打开 `httpd_can_network_connect` 并给非 443 公网端口打 `http_port_t` 标签；nginx 设为开机自启。
 
 脚本运行完成后，**请在 DSH 面板把「服务器用户名」从 `root` 改为 `dshtunnel`**，确认隧道能连通后再考虑禁止 root 远程登录——这样电脑上的私钥不再等于服务器 root 权限。
 
 > **安全建议**：
-> - 请在云厂商控制台安全组及本机防火墙（`ufw` / `nftables`）中放行你的公网 mTLS 端口（如 `8443/tcp`）。
+> - 请在云厂商控制台安全组及本机防火墙（脚本已自动处理 `ufw` / `firewalld`，其他防火墙需手动放行）中放行你的公网 mTLS 端口（如 `8443/tcp`）。
 > - 若服务器同时运行重要业务，建议对 SSH `22` 端口配置固定源 IP 白名单。
 
 ---
