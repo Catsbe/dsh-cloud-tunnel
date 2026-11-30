@@ -97,12 +97,17 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
 - 管理接口「拿不准就拒绝」：DSH 鉴权服务缺失、返回无法识别的结果或抛异常时一律 503；Host / Origin / 跨站检查始终执行；POST 只接收 `application/json`。
 - 服务器地址与用户名做格式校验，防止被 ssh 当作命令行选项；ssh 使用独立的 `~/.dsh/cloud-tunnel-known_hosts`。
 - 换令牌、改端口、网桥重建时立即断开所有已建立的 WebSocket。
-- 服务器脚本：`umask 077`、证书密码不再出现在命令行参数、自签证书带 subjectAltName、隧道账号只允许转发一个端口并禁止本地转发。
+- 服务器脚本：`umask 077`、证书密码不再出现在命令行参数、自签证书带 subjectAltName（公网地址是 IP 时用 `IP:`）、隧道账号只允许转发一个端口并禁止本地转发。
+- 本地网桥没在监听时（例如 58000 被其他程序占用）不启动 SSH 隧道，避免云端流量和 Token 被转给占用端口的程序；面板显示原因，网桥重试成功后自动连接。
+- 管理接口只接受 JSON 对象请求体，其他内容立即返回 400；DSH 鉴权返回的拒绝状态码不在 400–599 时一律按 503 处理。
 
 **稳定性**
 - 域名解析失败（开机 / 唤醒时网络未就绪）改为退避重试；网桥端口被占时按 2/4/8/16/30 秒重试；DSH 内部端口变化时网桥自动跟随；孤儿 ssh 清理超时放宽到 10 秒。
-- DSH 登录格式自检：启动时确认 DSH 认可插件签发的登录凭证，不兼容时面板显示红色提示，并会重新读取 DSH 密钥后重试；可手动调用 `POST /api/cloud-tunnel/self-check`。
+- DSH 登录格式自检：启动时（以及网桥端口被占、靠重试才起来时）确认 DSH 认可插件签发的登录凭证，不兼容时面板显示红色提示，并会重新读取 DSH 密钥后重试；可手动调用 `POST /api/cloud-tunnel/self-check`。
+- 网桥的启动、重建、关闭改为串行执行，连续保存配置不会留下多余的监听端口。
 - 服务器脚本兼容 Ubuntu 22/24、Debian 12 自带的 Nginx（去掉 `http2 on;`），支持 apt-get / dnf / yum，Nginx 与 sshd 配置校验失败会自动回滚并退出。
+- 服务器脚本支持 RHEL 系（Rocky / Alma / RHEL / Alibaba Cloud Linux 3）：Nginx 设为开机自启，自动处理 SELinux（`httpd_can_network_connect`、非 443 端口的 `http_port_t` 标签）和 firewalld；OpenSSH 低于 7.8 或 OpenSSL 低于 1.1.1 时在开头直接报错退出；`UsePAM no` 的服务器上隧道账号也能用密钥登录。
+- SSH 主机密钥变化时，提示里写明要清理的是插件自己的 `~/.dsh/cloud-tunnel-known_hosts`。
 
 **日志**
 - 新增落盘日志 `~/.dsh/logs/dsh-cloud-tunnel.log`（1MB 轮转、保留 3 份、本地时间带时区）：启动版本、网桥与 SSH 状态、自检结果、登录审计（经隧道的请求记录手机真实 IP）；Token、Cookie、密钥自动打码。
