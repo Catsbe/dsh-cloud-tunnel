@@ -5,6 +5,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
+import { classifySshFailure } from "./lib/ssh-failure.js";
 
 export const name = "dsh-cloud-tunnel";
 export const inject = ["webServer"];
@@ -17,6 +18,7 @@ const PID_FILE = join(DSH_HOME, "cloud-tunnel-ssh.pid");
 const BRIDGE_COOKIE_NAME = "dsh-bridge-session";
 const BRIDGE_SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const DSH_COOKIE_TTL_MS = 24 * 3600 * 1000;
+const BRIDGE_RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
 
 function encodeBase64Url(buffer) {
   return Buffer.from(buffer).toString("base64").replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
@@ -335,7 +337,11 @@ export function apply(ctx) {
   let config = loadConfig();
   let bridgeServer = null;
   let currentBridgePort = null;
+  let bridgeTarget = null;
   let bridgeError = null;
+  let bridgeRetryTimer = null;
+  let bridgeRetryAttempt = 0;
+  const bridgeUpgradeConnections = new Set();
   const authFailures = new Map();
   let activeSshProc = null;
   let sshGeneration = 0;
@@ -378,14 +384,14 @@ export function apply(ctx) {
         execFile(
           "powershell",
           ["-NoProfile", "-NonInteractive", "-Command", psScript],
-          { windowsHide: true, timeout: 2500 },
+          { windowsHide: true, timeout: 10000 },
           () => resolve()
         );
       } else {
         execFile(
           "pkill",
           ["-f", `ssh.*-R.*${forwardSpec}`],
-          { timeout: 2000 },
+          { timeout: 5000 },
           () => resolve()
         );
       }
@@ -477,60 +483,6 @@ export function apply(ctx) {
         lastError = null;
       }
     });
-  }
-
-  function classifySshFailure(stderrText, code, remotePort) {
-    const raw = (stderrText || "").trim();
-    const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    const meaningfulLines = lines.filter(l => !/^debug\d+:/i.test(l) && !l.startsWith("Warning: Permanently added"));
-    const msg = meaningfulLines.join("\n") || raw;
-
-    if (/remote port forwarding failed/i.test(msg)) {
-      return {
-        retryable: true,
-        message: `服务器远程端口 ${remotePort} 已被占用（可能是残留连接尚未释放），正在退避重试`
-      };
-    }
-    if (/Permission denied|Too many authentication failures|No more authentication methods/i.test(msg)) {
-      return {
-        retryable: false,
-        message: "SSH 认证失败：请检查用户名、私钥文件或密码（已停止自动重试以避免触发服务器封禁）"
-      };
-    }
-    if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(msg)) {
-      return {
-        retryable: false,
-        message: "SSH 主机密钥校验失败：请检查服务器 known_hosts 记录或服务器 IP 是否变更"
-      };
-    }
-    if (/Could not resolve hostname|Name or service not known/i.test(msg)) {
-      return {
-        retryable: false,
-        message: "无法解析服务器地址，请检查 IP 或域名配置"
-      };
-    }
-    if (/Connection refused/i.test(msg)) {
-      return {
-        retryable: true,
-        message: "服务器拒绝连接，请检查服务器 IP 与 SSH 端口"
-      };
-    }
-    if (/timed out/i.test(msg)) {
-      return {
-        retryable: true,
-        message: "连接服务器超时，请检查网络、服务器 IP 或安全组防火墙"
-      };
-    }
-    if (meaningfulLines.length > 0) {
-      return {
-        retryable: true,
-        message: meaningfulLines[0].slice(0, 220)
-      };
-    }
-    return {
-      retryable: true,
-      message: `SSH 意外退出 (退出代码: ${code})`
-    };
   }
 
   function startSsh() {
@@ -902,12 +854,49 @@ export function apply(ctx) {
     return { authenticated: false, badHeaderToken: hasHeaderToken };
   }
 
+  function clearBridgeRetryTimer() {
+    if (bridgeRetryTimer) {
+      clearTimeout(bridgeRetryTimer);
+      bridgeRetryTimer = null;
+    }
+  }
+
+  function destroyBridgeUpgradeConnections() {
+    for (const conn of bridgeUpgradeConnections) {
+      try { conn.clientSocket.destroy(); } catch (_) {}
+      try { conn.proxySocket.destroy(); } catch (_) {}
+    }
+    bridgeUpgradeConnections.clear();
+  }
+
+  function scheduleBridgeRetry(reason, targetDshPort, targetDshHost, targetIsHttps) {
+    if (isDisposing) return;
+    if (bridgeRetryAttempt >= BRIDGE_RETRY_DELAYS_MS.length) return;
+    const delayMs = BRIDGE_RETRY_DELAYS_MS[bridgeRetryAttempt];
+    bridgeRetryAttempt += 1;
+    bridgeError = `${reason}，将在 ${delayMs / 1000} 秒后重试`;
+    clearBridgeRetryTimer();
+    bridgeRetryTimer = setTimeout(() => {
+      bridgeRetryTimer = null;
+      if (isDisposing) return;
+      attemptBridge(targetDshPort, targetDshHost, targetIsHttps).then((ok) => {
+        if (!ok || isDisposing) return;
+        if (config.enabled && config.autoStart && config.serverHost && config.serverHost.trim() && !activeSshProc) {
+          startSsh();
+        }
+      });
+    }, delayMs);
+  }
+
   function closeBridgeServer() {
     return new Promise((resolve) => {
+      clearBridgeRetryTimer();
+      destroyBridgeUpgradeConnections();
       if (!bridgeServer) return resolve();
       const srv = bridgeServer;
       bridgeServer = null;
       currentBridgePort = null;
+      bridgeTarget = null;
       if (!srv.listening) return resolve();
       let done = false;
       const finish = () => {
@@ -934,13 +923,25 @@ export function apply(ctx) {
 
   async function ensureBridge(targetDshPort, targetDshHost = "127.0.0.1", targetIsHttps = false) {
     const localPort = Number(config.localPort) || 58000;
-    const listenHost = "127.0.0.1";
-    if (bridgeServer && bridgeServer.listening && currentBridgePort === localPort) {
+    clearBridgeRetryTimer();
+    bridgeRetryAttempt = 0;
+    const sameTarget = bridgeTarget
+      && bridgeTarget.port === targetDshPort
+      && bridgeTarget.host === targetDshHost
+      && bridgeTarget.isHttps === targetIsHttps;
+    if (bridgeServer && bridgeServer.listening && currentBridgePort === localPort && sameTarget) {
       bridgeError = null;
       return true;
     }
+    return await attemptBridge(targetDshPort, targetDshHost, targetIsHttps);
+  }
+
+  async function attemptBridge(targetDshPort, targetDshHost = "127.0.0.1", targetIsHttps = false) {
+    const localPort = Number(config.localPort) || 58000;
+    const listenHost = "127.0.0.1";
     await closeBridgeServer();
     bridgeError = null;
+    bridgeTarget = { port: targetDshPort, host: targetDshHost, isHttps: targetIsHttps };
 
     const connectHost = resolveDshConnectHost(targetDshHost);
     const authorityHost = resolveDshAuthorityHost(targetDshHost);
@@ -1249,6 +1250,11 @@ export function apply(ctx) {
         proxySocket.pipe(clientSocket);
       });
 
+      const upgradeConn = { clientSocket, proxySocket };
+      bridgeUpgradeConnections.add(upgradeConn);
+      clientSocket.once("close", () => bridgeUpgradeConnections.delete(upgradeConn));
+      proxySocket.once("close", () => bridgeUpgradeConnections.delete(upgradeConn));
+
       proxySocket.on("error", () => clientSocket.destroy());
       proxySocket.on("close", () => clientSocket.destroy());
       clientSocket.on("error", () => proxySocket.destroy());
@@ -1265,10 +1271,12 @@ export function apply(ctx) {
       const srv = bridgeServer;
       const onListenError = (err) => {
         console.error(`[dsh-cloud-tunnel] Bridge server error on ${listenHost}:${localPort}:`, err.message);
-        bridgeError = `本地网桥端口 ${listenHost}:${localPort} 启动失败: ${err.message}`;
+        const reason = `本地网桥端口 ${listenHost}:${localPort} 启动失败: ${err.message}`;
+        bridgeError = reason;
         currentBridgePort = null;
         if (bridgeServer === srv) bridgeServer = null;
         try { srv.close(); } catch (_) {}
+        scheduleBridgeRetry(reason, targetDshPort, targetDshHost, targetIsHttps);
         finish(false);
       };
       srv.once("error", onListenError);
@@ -1487,6 +1495,7 @@ export function apply(ctx) {
           return;
         }
         config.bridgeToken = generateBridgeToken();
+        destroyBridgeUpgradeConnections();
         saveConfig(config);
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
         res.end(JSON.stringify({ success: true, bridgeToken: config.bridgeToken }));
@@ -1712,6 +1721,7 @@ echo "=========================================================="
   // Cleanup on DSH shutdown or plugin unload
   ctx.effect(() => async () => {
     isDisposing = true;
+    clearBridgeRetryTimer();
     await Promise.all([stopSsh(false), closeBridgeServer()]);
     cleanupStaleAskpassFiles();
     console.log(`[dsh-cloud-tunnel] Disposed cleanly.`);
