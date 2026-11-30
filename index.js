@@ -6,6 +6,7 @@ import { connect as netConnect } from "node:net";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { classifySshFailure } from "./lib/ssh-failure.js";
+import { createLogger } from "./lib/logger.js";
 
 export const name = "dsh-cloud-tunnel";
 export const inject = ["webServer"];
@@ -19,6 +20,25 @@ const BRIDGE_COOKIE_NAME = "dsh-bridge-session";
 const BRIDGE_SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const DSH_COOKIE_TTL_MS = 24 * 3600 * 1000;
 const BRIDGE_RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
+
+// Card T4: rotating on-disk log. Created at module level with the same parameters
+// the apply() logger uses, so module-top-level helpers can log too; apply() shares
+// this instance. getSecrets reads the live config/secret so rotated tokens and
+// reloaded DSH keys are always redacted.
+let activeConfig = null;
+let cachedSecret = null;
+const logger = createLogger({
+  dir: join(DSH_HOME, "logs"),
+  echo: true,
+  getSecrets: () => {
+    const secrets = [];
+    if (activeConfig && typeof activeConfig.bridgeToken === "string" && activeConfig.bridgeToken) {
+      secrets.push(activeConfig.bridgeToken);
+    }
+    if (cachedSecret) secrets.push(encodeBase64Url(cachedSecret));
+    return secrets;
+  }
+});
 
 function encodeBase64Url(buffer) {
   return Buffer.from(buffer).toString("base64").replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
@@ -86,7 +106,7 @@ function loadConfig() {
       needsSave = true;
     }
   } catch (err) {
-    console.warn(`[dsh-cloud-tunnel] Failed to parse config, using defaults:`, err.message);
+    logger.warn(`[dsh-cloud-tunnel] Failed to parse config, using defaults: ${err.message}`);
     needsSave = true;
   }
   if (typeof cfg.bridgeToken !== "string" || cfg.bridgeToken.trim().length < 24) {
@@ -109,7 +129,7 @@ function saveConfig(cfg) {
       try { chmodSync(CONFIG_FILE, 0o600); } catch (_) {}
     }
   } catch (err) {
-    console.error(`[dsh-cloud-tunnel] Failed to save config:`, err.message);
+    logger.error(`[dsh-cloud-tunnel] Failed to save config: ${err.message}`);
   }
 }
 
@@ -127,12 +147,12 @@ function loadDshSecret() {
     const buf = Buffer.from(value.replaceAll("-", "+").replaceAll("_", "/") + padding, "base64");
     return buf.byteLength === 32 ? buf : null;
   } catch (e) {
-    console.error("[dsh-cloud-tunnel] Failed to load DSH secret:", e.message);
+    logger.error(`[dsh-cloud-tunnel] Failed to load DSH secret: ${e.message}`);
     return null;
   }
 }
 
-let cachedSecret = loadDshSecret();
+cachedSecret = loadDshSecret();
 
 function resolveDshAuthorityHost(rawHost) {
   const h = typeof rawHost === "string" ? rawHost.trim() : "";
@@ -358,8 +378,14 @@ function renderBridgeAuthPage() {
 }
 
 export function apply(ctx) {
+  let pluginVersion = "unknown";
+  try {
+    pluginVersion = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version || "unknown";
+  } catch (_) {}
+  logger.info(`[dsh-cloud-tunnel] plugin v${pluginVersion} starting (Node ${process.version}, platform ${process.platform})`);
   cleanupStaleAskpassFiles();
   let config = loadConfig();
+  activeConfig = config;
   let bridgeServer = null;
   let currentBridgePort = null;
   let bridgeTarget = null;
@@ -551,13 +577,13 @@ export function apply(ctx) {
       if (!isValidSshServerHost(host)) {
         sshStatus = "error";
         lastError = SSH_HOST_ERROR;
-        console.error(`[dsh-cloud-tunnel] ${lastError}`);
+        logger.error(`[dsh-cloud-tunnel] ${lastError}`);
         return;
       }
       if (!SSH_USER_PATTERN.test(user)) {
         sshStatus = "error";
         lastError = SSH_USER_ERROR;
-        console.error(`[dsh-cloud-tunnel] ${lastError}`);
+        logger.error(`[dsh-cloud-tunnel] ${lastError}`);
         return;
       }
 
@@ -586,10 +612,11 @@ export function apply(ctx) {
       } else {
         lastError = `私钥文件未找到: ${keyPath || "(未填写)"}`;
         sshStatus = "error";
-        console.error(`[dsh-cloud-tunnel] ${lastError}`);
+        logger.error(`[dsh-cloud-tunnel] ${lastError}`);
         return;
       }
 
+      logger.info(`[dsh-cloud-tunnel] Starting SSH tunnel: ${user}@${host}:${port} (remote forward 127.0.0.1:${remotePort} -> 127.0.0.1:${localPort})`);
       sshArgs.push(`${user}@${host}`);
 
       const markConnected = () => {
@@ -602,7 +629,7 @@ export function apply(ctx) {
           sshStatus = "connected";
           lastError = null;
           reconnectAttempts = 0;
-          console.log(`[dsh-cloud-tunnel] SSH tunnel established -> ${user}@${host}:${remotePort}`);
+          logger.info(`[dsh-cloud-tunnel] SSH tunnel established -> ${user}@${host}:${remotePort}`);
         }
       };
 
@@ -633,7 +660,7 @@ export function apply(ctx) {
           // OpenSSH is active but did not finish remote port forwarding within 15s
           lastError = "SSH 连接或端口转发超时（15 秒未就绪），正在重试";
           sshStatus = "error";
-          console.warn(`[dsh-cloud-tunnel] ${lastError}`);
+          logger.warn(`[dsh-cloud-tunnel] ${lastError}`);
           killProcessGracefully(proc);
         }, 15000);
 
@@ -644,7 +671,7 @@ export function apply(ctx) {
           if (/^debug\d+:/im.test(msg)) {
             sawDebugOutput = true;
           } else if (msg.trim()) {
-            console.warn(`[dsh-cloud-tunnel] SSH stderr: ${msg.trim()}`);
+            logger.warn(`[dsh-cloud-tunnel] SSH stderr: ${msg.trim()}`);
           }
           if (/remote forward success|All remote forwarding requests processed|Allocated port \d+/i.test(stderrBuf)) {
             markConnected();
@@ -670,7 +697,7 @@ export function apply(ctx) {
           const failure = classifySshFailure(stderrBuf, code, remotePort);
           lastError = lastError && sshStatus === "error" && !stderrBuf.trim() ? lastError : failure.message;
           sshStatus = "error";
-          console.log(`[dsh-cloud-tunnel] SSH tunnel exited with code ${code}: ${lastError}`);
+          logger.info(`[dsh-cloud-tunnel] SSH tunnel exited with code ${code}: ${lastError}`);
 
           if (!failure.retryable) {
             return;
@@ -678,9 +705,10 @@ export function apply(ctx) {
 
           const delayMs = Math.min(60000, 5000 * (2 ** Math.min(reconnectAttempts, 4)));
           reconnectAttempts += 1;
+          logger.info(`[dsh-cloud-tunnel] SSH reconnect scheduled in ${delayMs / 1000}s (attempt #${reconnectAttempts})`);
           retryTimer = setTimeout(() => {
             if (isDisposing || !config.enabled || myGen !== sshGeneration) return;
-            console.log(`[dsh-cloud-tunnel] Reconnecting SSH tunnel (attempt #${reconnectAttempts})...`);
+            logger.info(`[dsh-cloud-tunnel] Reconnecting SSH tunnel (attempt #${reconnectAttempts})...`);
             startSsh();
           }, delayMs);
         });
@@ -694,12 +722,12 @@ export function apply(ctx) {
             ? "未找到 ssh 命令，请确认系统已安装 OpenSSH Client"
             : `无法启动 SSH: ${err.message}`;
           sshStatus = "error";
-          console.error(`[dsh-cloud-tunnel] ${lastError}`);
+          logger.error(`[dsh-cloud-tunnel] ${lastError}`);
         });
       } catch (e) {
         lastError = e.message;
         sshStatus = "error";
-        console.error(`[dsh-cloud-tunnel] Failed to spawn SSH:`, e.message);
+        logger.error(`[dsh-cloud-tunnel] Failed to spawn SSH: ${e.message}`);
       }
     });
   }
@@ -786,6 +814,27 @@ export function apply(ctx) {
     return (req.socket && req.socket.remoteAddress) ? String(req.socket.remoteAddress) : "unknown";
   }
 
+  // Audit client IP: when the tunnel peer is loopback (cloud Nginx forwarding via
+  // the SSH tunnel), the real client address arrives in X-Real-IP; otherwise use
+  // the socket address. Rate-limit keys still use getClientKey (unchanged).
+  function getClientIp(req) {
+    const remote = getClientKey(req);
+    if (remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1") {
+      const real = req.headers["x-real-ip"];
+      if (typeof real === "string" && real.trim()) return real.trim();
+    }
+    return remote;
+  }
+
+  // Log a rate-limit hit once per client per window.
+  function logRateLimited(clientKey, clientIp, where) {
+    const rec = authFailures.get(clientKey);
+    if (rec && !rec.limitLogged) {
+      rec.limitLogged = true;
+      logger.warn(`[dsh-cloud-tunnel] Bridge rate limit triggered: client=${clientIp} (${where})`);
+    }
+  }
+
   function isRateLimited(clientKey) {
     const now = Date.now();
     const rec = authFailures.get(clientKey);
@@ -861,10 +910,14 @@ export function apply(ctx) {
 
   function scheduleBridgeRetry(reason, targetDshPort, targetDshHost, targetIsHttps) {
     if (isDisposing) return;
-    if (bridgeRetryAttempt >= BRIDGE_RETRY_DELAYS_MS.length) return;
+    if (bridgeRetryAttempt >= BRIDGE_RETRY_DELAYS_MS.length) {
+      logger.error(`[dsh-cloud-tunnel] Bridge retries exhausted: ${reason}`);
+      return;
+    }
     const delayMs = BRIDGE_RETRY_DELAYS_MS[bridgeRetryAttempt];
     bridgeRetryAttempt += 1;
     bridgeError = `${reason}，将在 ${delayMs / 1000} 秒后重试`;
+    logger.warn(`[dsh-cloud-tunnel] Bridge retry scheduled in ${delayMs / 1000}s (attempt ${bridgeRetryAttempt}/${BRIDGE_RETRY_DELAYS_MS.length}): ${reason}`);
     clearBridgeRetryTimer();
     bridgeRetryTimer = setTimeout(() => {
       bridgeRetryTimer = null;
@@ -884,10 +937,12 @@ export function apply(ctx) {
       destroyBridgeUpgradeConnections();
       if (!bridgeServer) return resolve();
       const srv = bridgeServer;
+      const closingPort = currentBridgePort;
       bridgeServer = null;
       currentBridgePort = null;
       bridgeTarget = null;
       if (!srv.listening) return resolve();
+      logger.info(`[dsh-cloud-tunnel] Bridge server on 127.0.0.1:${closingPort} shutting down`);
       let done = false;
       const finish = () => {
         if (done) return;
@@ -960,6 +1015,7 @@ export function apply(ctx) {
           return;
         }
         if (isRateLimited(clientKey)) {
+          logRateLimited(clientKey, getClientIp(req), "auth");
           res.writeHead(429, { "Content-Type": "application/json", "Cache-Control": "no-store" });
           res.end(JSON.stringify({ ok: false, error: "尝试次数过多，请稍后再试" }));
           return;
@@ -992,11 +1048,13 @@ export function apply(ctx) {
           }
           if (!candidate || !constantTimeEqualStr(candidate, config.bridgeToken)) {
             recordAuthFailure(clientKey);
+            logger.warn(`[dsh-cloud-tunnel] Bridge auth failed: client=${getClientIp(req)} method=${req.method} path=${reqPath}`);
             res.writeHead(401, { "Content-Type": "application/json", "Cache-Control": "no-store" });
             res.end(JSON.stringify({ ok: false, error: "Bridge Token 无效" }));
             return;
           }
           clearAuthFailures(clientKey);
+          logger.info(`[dsh-cloud-tunnel] Bridge token login ok: client=${getClientIp(req)} path=${reqPath}`);
           res.writeHead(200, {
             "Content-Type": "application/json; charset=utf-8",
             "Cache-Control": "no-store",
@@ -1019,6 +1077,7 @@ export function apply(ctx) {
       }
 
       if (isRateLimited(clientKey)) {
+        logRateLimited(clientKey, getClientIp(req), "request");
         res.writeHead(429, { "Content-Type": "application/json", "Cache-Control": "no-store" });
         res.end(JSON.stringify({ error: "Too many failed auth attempts" }));
         return;
@@ -1026,6 +1085,7 @@ export function apply(ctx) {
 
       const auth = authenticateRequest(req);
       if (!auth.authenticated) {
+        logger.warn(`[dsh-cloud-tunnel] Bridge auth failed: client=${getClientIp(req)} method=${req.method} path=${reqPath}`);
         if (auth.badHeaderToken) {
           recordAuthFailure(clientKey);
         }
@@ -1060,6 +1120,9 @@ export function apply(ctx) {
       }
 
       clearAuthFailures(clientKey);
+      if (auth.via === "token") {
+        logger.info(`[dsh-cloud-tunnel] Bridge token login ok: client=${getClientIp(req)} path=${reqPath}`);
+      }
 
       if (reqPath === "/_dsh_ping") {
         const headers = {
@@ -1169,6 +1232,7 @@ export function apply(ctx) {
 
       const clientKey = getClientKey(req);
       if (isRateLimited(clientKey)) {
+        logRateLimited(clientKey, getClientIp(req), "upgrade");
         try {
           clientSocket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
         } catch (_) {}
@@ -1178,6 +1242,7 @@ export function apply(ctx) {
 
       const auth = authenticateRequest(req);
       if (!auth.authenticated) {
+        logger.warn(`[dsh-cloud-tunnel] Bridge WebSocket auth failed: client=${getClientIp(req)} method=${req.method} path=${(req.url || "/").split("?")[0]}`);
         if (auth.badHeaderToken) {
           recordAuthFailure(clientKey);
         }
@@ -1189,6 +1254,9 @@ export function apply(ctx) {
       }
 
       clearAuthFailures(clientKey);
+      if (auth.via === "token") {
+        logger.info(`[dsh-cloud-tunnel] Bridge token login ok (WebSocket): client=${getClientIp(req)} path=${(req.url || "/").split("?")[0]}`);
+      }
       const cookieInfo = mintDshCookie(targetDshPort, authorityHost, targetIsHttps);
       const localOrigin = `${scheme}://${authorityHost}:${targetDshPort}`;
 
@@ -1260,7 +1328,7 @@ export function apply(ctx) {
       };
       const srv = bridgeServer;
       const onListenError = (err) => {
-        console.error(`[dsh-cloud-tunnel] Bridge server error on ${listenHost}:${localPort}:`, err.message);
+        logger.error(`[dsh-cloud-tunnel] Bridge server error on ${listenHost}:${localPort}: ${err.message}`);
         const reason = `本地网桥端口 ${listenHost}:${localPort} 启动失败: ${err.message}`;
         bridgeError = reason;
         currentBridgePort = null;
@@ -1273,11 +1341,11 @@ export function apply(ctx) {
       srv.listen(localPort, listenHost, () => {
         srv.off("error", onListenError);
         srv.on("error", (err) => {
-          console.error(`[dsh-cloud-tunnel] Bridge runtime error:`, err.message);
+          logger.error(`[dsh-cloud-tunnel] Bridge runtime error: ${err.message}`);
         });
         bridgeError = null;
         currentBridgePort = localPort;
-        console.log(`[dsh-cloud-tunnel] Local bridge active on ${listenHost}:${localPort} -> ${connectHost}:${targetDshPort}`);
+        logger.info(`[dsh-cloud-tunnel] Local bridge active on ${listenHost}:${localPort} -> ${connectHost}:${targetDshPort}`);
         finish(true);
       });
     });
@@ -1288,7 +1356,7 @@ export function apply(ctx) {
     const dshPort = webCtx.webServer.port;
     const dshHost = webCtx.webServer.host || "127.0.0.1";
     const dshIsHttps = webCtx.webServer.protocol === "https:";
-    console.log(`[dsh-cloud-tunnel] DSH internal webServer detected: ${dshIsHttps ? "https" : "http"}://${dshHost}:${dshPort}`);
+    logger.info(`[dsh-cloud-tunnel] DSH internal webServer detected: ${dshIsHttps ? "https" : "http"}://${dshHost}:${dshPort}`);
 
     const routeDisposers = [];
     let selfCheckTimer = null;
@@ -1432,7 +1500,9 @@ export function apply(ctx) {
       const finish = (state, message) => {
         dshAuthCheck = { state, message, checkedAt: Date.now() };
         if (state === "incompatible") {
-          console.warn(`[dsh-cloud-tunnel] DSH 登录自检: ${message}`);
+          logger.warn(`[dsh-cloud-tunnel] DSH 登录自检: ${message}`);
+        } else {
+          logger.info(`[dsh-cloud-tunnel] DSH 登录自检: ${state} - ${message}`);
         }
         return dshAuthCheck;
       };
@@ -1576,8 +1646,11 @@ export function apply(ctx) {
           return;
         }
 
+        const changedFields = Object.keys(nextConfig).filter((k) => nextConfig[k] !== config[k]);
         config = nextConfig;
+        activeConfig = config;
         saveConfig(config);
+        logger.info(`[dsh-cloud-tunnel] Config saved: changed fields: ${changedFields.join(", ") || "(none)"}`);
         const bridgeOk = await ensureBridge(dshPort, dshHost, dshIsHttps);
         reconnectAttempts = 0;
         if (config.enabled) {
@@ -1607,6 +1680,7 @@ export function apply(ctx) {
         config.bridgeToken = generateBridgeToken();
         destroyBridgeUpgradeConnections();
         saveConfig(config);
+        logger.info(`[dsh-cloud-tunnel] Bridge token rotated (new token not logged)`);
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
         res.end(JSON.stringify({ success: true, bridgeToken: config.bridgeToken }));
       }
@@ -1625,8 +1699,10 @@ export function apply(ctx) {
           sendJson(res, 400, { error: "请先填写云服务器 IP / 域名并保存配置", needConfig: true });
           return;
         }
+        const wasEnabled = config.enabled;
         config.enabled = true;
         saveConfig(config);
+        if (!wasEnabled) logger.info(`[dsh-cloud-tunnel] Config saved: changed fields: enabled`);
         reconnectAttempts = 0;
         await ensureBridge(dshPort, dshHost, dshIsHttps);
         startSsh();
@@ -1650,8 +1726,10 @@ export function apply(ctx) {
           return;
         }
         if (updated.enabled && (!config.serverHost || !config.serverHost.trim())) {
+          const prevEnabled = config.enabled;
           config.enabled = false;
           saveConfig(config);
+          if (prevEnabled) logger.info(`[dsh-cloud-tunnel] Config saved: changed fields: enabled`);
           sendJson(res, 400, {
             error: "请先填写云服务器 IP / 域名并保存配置",
             needConfig: true,
@@ -1660,8 +1738,10 @@ export function apply(ctx) {
           });
           return;
         }
+        const prevEnabled = config.enabled;
         config.enabled = updated.enabled;
         saveConfig(config);
+        if (prevEnabled !== config.enabled) logger.info(`[dsh-cloud-tunnel] Config saved: changed fields: enabled`);
         reconnectAttempts = 0;
         if (config.enabled) {
           await ensureBridge(dshPort, dshHost, dshIsHttps);
@@ -1843,6 +1923,7 @@ echo "=========================================================="
       if (!isDisposing && config.enabled && (!config.serverHost || !config.serverHost.trim())) {
         config.enabled = false;
         saveConfig(config);
+        logger.info(`[dsh-cloud-tunnel] Config saved: changed fields: enabled`);
         return;
       }
       if (!isDisposing && bridgeOk && config.autoStart && config.enabled) {
@@ -1854,9 +1935,10 @@ echo "=========================================================="
   // Cleanup on DSH shutdown or plugin unload
   ctx.effect(() => async () => {
     isDisposing = true;
+    logger.info(`[dsh-cloud-tunnel] Plugin unloading: stopping SSH tunnel and bridge`);
     clearBridgeRetryTimer();
     await Promise.all([stopSsh(false), closeBridgeServer()]);
     cleanupStaleAskpassFiles();
-    console.log(`[dsh-cloud-tunnel] Disposed cleanly.`);
+    logger.info(`[dsh-cloud-tunnel] Disposed cleanly.`);
   }, "dsh-cloud-tunnel: lifecycle");
 }
