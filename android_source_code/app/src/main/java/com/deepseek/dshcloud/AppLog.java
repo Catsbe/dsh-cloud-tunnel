@@ -8,6 +8,8 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.webkit.WebView;
 
@@ -374,6 +376,24 @@ final class AppLog {
             }
         }
         return out.toByteArray();
+    }
+
+    /** 后台线程导出，结束后在主线程用 Toast 提示结果（使用 Application Context，界面关闭也不受影响）。 */
+    static void exportAsync(Context ctx, final Uri target) {
+        final Context app = ctx.getApplicationContext();
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        new Thread(() -> {
+            String result;
+            try {
+                exportTo(app, target);
+                result = "诊断日志已导出";
+            } catch (IOException | RuntimeException e) {
+                w("App", "导出诊断日志失败", e);
+                result = "导出失败: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            }
+            final String message = result;
+            mainHandler.post(() -> UiKit.toast(app, message));
+        }, "dsh-log-export").start();
     }
 
     /** 按时间顺序合并三份日志写入用户通过 SAF 选择的位置。在后台线程调用。 */

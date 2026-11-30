@@ -17,6 +17,11 @@ final class AppConstants {
     static final long NETWORK_DEBOUNCE_MS = 1000;
     /** 连按两次返回键退出的时间窗口。 */
     static final long BACK_EXIT_WINDOW_MS = 2000;
+    /** 下载时手动跟随重定向的最大次数（每一跳都重新判断是否与 wanUrl 同源）。 */
+    static final int MAX_DOWNLOAD_REDIRECTS = 5;
+    /** WebView 渲染进程退出后自动重建的限流：窗口内超过次数就停下等用户点重试，避免死循环。 */
+    static final long RENDERER_CRASH_WINDOW_MS = 60000;
+    static final int RENDERER_MAX_RECREATES = 3;
 
     // ---- 大小上限 ----
     static final int MAX_P12_BYTES = 5 * 1024 * 1024;

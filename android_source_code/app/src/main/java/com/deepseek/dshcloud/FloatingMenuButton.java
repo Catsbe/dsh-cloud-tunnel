@@ -69,6 +69,12 @@ final class FloatingMenuButton {
         label.setText("☰ " + text);
     }
 
+    /** 设置页/扫码页显示时隐藏（悬浮按钮有 elevation，会盖住它们右上角的「返回」）。 */
+    void setVisible(boolean visible) {
+        if (pill == null) return;
+        pill.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private void installDrag() {
         final float[] down = new float[4]; // rawX, rawY, viewX, viewY

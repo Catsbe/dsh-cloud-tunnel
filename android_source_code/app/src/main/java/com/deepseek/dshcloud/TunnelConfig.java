@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
 
+import java.io.File;
 import java.util.Locale;
 
 /**
@@ -20,6 +21,8 @@ final class TunnelConfig {
     private static final String K_P12_PASS_ENC = "p12PasswordEnc";
     private static final String K_SYSTEM_ALIAS = "systemCertAlias";
     private static final String K_PINNED_SHA256 = "pinnedSha256";
+    private static final String K_LEGACY_CLEANED = "legacyCleanupDone";
+    private static final String LEGACY_PREF_NAME = "dsh_cloud_tunnel_prefs";
 
     static final String CERT_NONE = "none";
     static final String CERT_P12 = "p12";
@@ -117,6 +120,37 @@ final class TunnelConfig {
 
     private static SharedPreferences prefs(Context ctx) {
         return ctx.getApplicationContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+    }
+
+    /**
+     * 只执行一次：删除旧版（4.0）残留的 SharedPreferences「dsh_cloud_tunnel_prefs」（内含明文令牌/密码）
+     * 以及私有目录里的 client_cert_*.p12、server_ca*.crt。只记数量，不记文件内容。可在后台线程调用。
+     */
+    static void cleanupLegacyDataOnce(Context ctx) {
+        Context app = ctx.getApplicationContext();
+        SharedPreferences sp = prefs(app);
+        if (sp.getBoolean(K_LEGACY_CLEANED, false)) return;
+        File legacyPrefs = new File(new File(app.getDataDir(), "shared_prefs"), LEGACY_PREF_NAME + ".xml");
+        boolean prefsRemoved = legacyPrefs.exists() && app.deleteSharedPreferences(LEGACY_PREF_NAME);
+        int removed = 0;
+        int failed = 0;
+        File[] files = app.getFilesDir().listFiles();
+        if (files != null) {
+            for (File f : files) {
+                String n = f.getName();
+                boolean legacy = (n.startsWith("client_cert_") && n.endsWith(".p12"))
+                        || (n.startsWith("server_ca") && n.endsWith(".crt"));
+                if (!legacy || !f.isFile()) continue;
+                if (f.delete()) {
+                    removed++;
+                } else {
+                    failed++;
+                }
+            }
+        }
+        sp.edit().putBoolean(K_LEGACY_CLEANED, true).apply();
+        AppLog.i(TAG, "旧版残留清理完成: 旧配置文件=" + (prefsRemoved ? "已删除" : "无")
+                + "，旧证书文件删除 " + removed + " 个" + (failed > 0 ? ("，删除失败 " + failed + " 个") : ""));
     }
 
     static String nonNull(String s) {

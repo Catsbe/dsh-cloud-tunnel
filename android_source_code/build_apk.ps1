@@ -77,10 +77,54 @@ $ApkName = "DSH-Cloud-V$VersionName.apk"
 $OutApk = Join-Path $OutDir $ApkName
 $StageOutApk = Join-Path $StageDir $ApkName
 
+# Prefer platforms/android-34/android.jar; otherwise pick the highest NUMERIC API level (not string order).
+function Resolve-PlatformJar {
+    param([string]$SdkDir)
+    $platformsDir = Join-Path $SdkDir "platforms"
+    $preferred = Join-Path $platformsDir "android-34\android.jar"
+    if (Test-Path $preferred) { return $preferred }
+    $best = $null
+    $bestLevel = -1
+    foreach ($dir in (Get-ChildItem $platformsDir -Directory -ErrorAction SilentlyContinue)) {
+        if ($dir.Name -match '^android-(\d+)') {
+            $level = [int]$Matches[1]
+            $jar = Join-Path $dir.FullName "android.jar"
+            if ($level -gt $bestLevel -and (Test-Path $jar)) {
+                $best = $jar
+                $bestLevel = $level
+            }
+        }
+    }
+    if ($best) {
+        Write-Host "WARNING: platforms/android-34 not found, using API $bestLevel android.jar instead."
+        if ($bestLevel -lt 31) {
+            throw "android.jar API $bestLevel is too old (need 31+ for android:dataExtractionRules; install platforms;android-34)."
+        }
+    }
+    return $best
+}
+
+# Pick the newest build-tools by numeric version (e.g. 34.0.0 > 9.0.0), ignoring non-numeric folder names.
+function Resolve-BuildTools {
+    param([string]$SdkDir)
+    $best = $null
+    $bestVersion = $null
+    foreach ($dir in (Get-ChildItem (Join-Path $SdkDir "build-tools") -Directory -ErrorAction SilentlyContinue)) {
+        if ($dir.Name -match '^(\d+)\.(\d+)\.(\d+)') {
+            $v = [version]("{0}.{1}.{2}" -f [int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+            if (-not $bestVersion -or $v -gt $bestVersion) {
+                $best = $dir.FullName
+                $bestVersion = $v
+            }
+        }
+    }
+    return $best
+}
+
 $SdkDir = Resolve-AndroidSdk
 $JavaBin = Resolve-JavaBin
-$BuildTools = Get-ChildItem (Join-Path $SdkDir "build-tools") | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
-$PlatformJar = Get-ChildItem (Join-Path $SdkDir "platforms") -Filter "android.jar" -Recurse | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+$BuildTools = Resolve-BuildTools $SdkDir
+$PlatformJar = Resolve-PlatformJar $SdkDir
 
 if (-not $BuildTools -or -not $PlatformJar) {
     throw "Missing Android build-tools or android.jar inside SDK: $SdkDir"
@@ -180,16 +224,25 @@ try {
         if (-not (Test-Path $DebugKeystore)) {
             Write-Host "Standard Android debug keystore not found; creating it once: $DebugKeystore"
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $DebugKeystore) | Out-Null
-            & $Keytool -genkeypair -v `
-                -keystore $DebugKeystore `
-                -alias $KeyAlias `
-                -keyalg RSA `
-                -keysize 2048 `
-                -validity 10000 `
-                -storepass $KsPass `
-                -keypass $KeyPass `
-                -dname "CN=Android Debug,O=Android,C=US"
-            if ($LASTEXITCODE -ne 0) { throw "keytool failed to create the debug keystore" }
+            # keytool writes progress/warnings to stderr; with "Stop" some hosts turn that into a terminating
+            # NativeCommandError. Relax locally and judge success only by the exit code.
+            $PrevErrorAction = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & $Keytool -genkeypair -v `
+                    -keystore $DebugKeystore `
+                    -alias $KeyAlias `
+                    -keyalg RSA `
+                    -keysize 2048 `
+                    -validity 10000 `
+                    -storepass $KsPass `
+                    -keypass $KeyPass `
+                    -dname "CN=Android Debug,O=Android,C=US"
+                $KeytoolExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $PrevErrorAction
+            }
+            if ($KeytoolExit -ne 0) { throw "keytool failed to create the debug keystore (exit code $KeytoolExit)" }
         }
         $KeystoreToSign = $DebugKeystore
         Write-Host "No release keystore configured; signing with the standard Android debug keystore: $DebugKeystore"

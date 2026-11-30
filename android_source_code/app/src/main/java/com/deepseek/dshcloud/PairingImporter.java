@@ -2,8 +2,14 @@ package com.deepseek.dshcloud;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.net.Uri;
 import android.util.Base64;
+import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -17,10 +23,17 @@ import java.nio.charset.StandardCharsets;
  */
 final class PairingImporter {
     private static final String TAG = "Pairing";
+    private static final String PREFIX = AppConstants.PAIRING_SCHEME + "://";
 
     interface Callback {
+        /** 主线程：当前配置。确认导入时以「点确认那一刻」的配置为准合并，避免用过期快照覆盖。 */
+        TunnelConfig currentConfig();
+
         /** 主线程：用户确认且已保存。 */
         void onPairingSaved(TunnelConfig saved, boolean serverChanged);
+
+        /** 主线程：弹出了对话框，宿主登记后在界面销毁时统一关闭。 */
+        void onDialogShown(AlertDialog dialog);
     }
 
     static final class Pairing {
@@ -43,9 +56,8 @@ final class PairingImporter {
             throw new IllegalArgumentException("配对码为空");
         }
         String trimmed = raw.trim();
-        String prefix = AppConstants.PAIRING_SCHEME + "://";
-        if (!trimmed.regionMatches(true, 0, prefix, 0, prefix.length())) {
-            throw new IllegalArgumentException("请使用 " + prefix + " 开头的配对码");
+        if (!trimmed.regionMatches(true, 0, PREFIX, 0, PREFIX.length())) {
+            throw new IllegalArgumentException("请使用 " + PREFIX + " 开头的配对码");
         }
         String d = Uri.parse(trimmed).getQueryParameter("d");
         if (d == null || d.trim().isEmpty()) {
@@ -77,8 +89,11 @@ final class PairingImporter {
     }
 
     /** 解析 → 确认框（显示电脑名与公网主机名）→ 用户确认后保存并回调。 */
-    static void confirmAndImport(final Activity activity, String raw, final String source,
-                                 final TunnelConfig current, final Callback callback) {
+    static void confirmAndImport(final Activity activity, String raw, final String source, final Callback callback) {
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            AppLog.w(TAG, "界面已关闭，忽略配对码 (来源=" + source + ")");
+            return;
+        }
         final Pairing p;
         try {
             p = parse(raw);
@@ -87,35 +102,41 @@ final class PairingImporter {
             UiKit.toast(activity, "无法识别配对码: " + e.getMessage());
             return;
         }
-        final TunnelConfig next = applyTo(current.copy(), p);
-        final boolean serverChanged = current.isComplete() && !next.sameServerAs(current);
-        AppLog.i(TAG, "收到配对码 (来源=" + source + "): 电脑=" + p.name + " 主机=" + next.getWanHost()
-                + " 端口=" + next.getWanPort() + " 含令牌=" + !p.token.isEmpty());
+        TunnelConfig current = callback.currentConfig();
+        TunnelConfig preview = applyTo(current.copy(), p);
+        boolean previewServerChanged = current.isComplete() && !preview.sameServerAs(current);
+        AppLog.i(TAG, "收到配对码 (来源=" + source + "): 电脑=" + p.name + " 主机=" + preview.getWanHost()
+                + " 端口=" + preview.getWanPort() + " 含令牌=" + !p.token.isEmpty());
 
         StringBuilder msg = new StringBuilder();
         msg.append("电脑名称：").append(p.name)
-                .append("\n公网主机：").append(next.getWanHost());
-        if (next.getWanPort() != 443) {
-            msg.append(":").append(next.getWanPort());
+                .append("\n公网主机：").append(preview.getWanHost());
+        if (preview.getWanPort() != 443) {
+            msg.append(":").append(preview.getWanPort());
         }
         msg.append("\n连接令牌：").append(p.token.isEmpty() ? "未包含" : "已包含");
-        if (current.isComplete() && !current.getNormalizedWanUrl().equals(next.getNormalizedWanUrl())) {
+        if (current.isComplete() && !current.getNormalizedWanUrl().equals(preview.getNormalizedWanUrl())) {
             msg.append("\n\n将替换当前电脑「").append(current.name).append("」(")
                     .append(current.getWanHost()).append(")");
             if (p.token.isEmpty()) {
                 msg.append("，旧令牌会被清空");
             }
-            if (serverChanged) {
+            if (previewServerChanged) {
                 msg.append("，并清除已固定的服务器证书指纹");
             }
             msg.append("。");
         }
         msg.append("\n\n只导入你自己电脑生成的配对码。");
 
-        new AlertDialog.Builder(activity)
+        AlertDialog dialog = new AlertDialog.Builder(activity)
                 .setTitle("导入电脑配对信息？")
                 .setMessage(msg.toString())
-                .setPositiveButton("确认导入", (dialog, which) -> {
+                .setPositiveButton("确认导入", (d, which) -> {
+                    // 以确认这一刻的最新配置为基础合并（期间可能固定了指纹或导入了证书）
+                    TunnelConfig latest = callback.currentConfig();
+                    TunnelConfig next = applyTo(latest.copy(), p);
+                    boolean serverChanged = latest.isComplete() && !next.sameServerAs(latest);
+                    next.secretsLost = false;
                     boolean stored = next.save(activity);
                     AppLog.i(TAG, "用户确认导入配对码 (来源=" + source + ")，服务器变更=" + serverChanged);
                     if (!stored) {
@@ -123,9 +144,10 @@ final class PairingImporter {
                     }
                     callback.onPairingSaved(next, serverChanged);
                 })
-                .setNegativeButton("取消", (dialog, which) ->
+                .setNegativeButton("取消", (d, which) ->
                         AppLog.i(TAG, "用户取消导入配对码 (来源=" + source + ")"))
                 .show();
+        callback.onDialogShown(dialog);
     }
 
     /**
@@ -146,5 +168,43 @@ final class PairingImporter {
             target.pinnedSha256 = "";
         }
         return target;
+    }
+
+    /** 粘贴配对码对话框：剪贴板里是配对码时自动填入，点「下一步」进入确认框。 */
+    static void showPasteDialog(final Activity activity, final Callback callback) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        final EditText input = UiKit.input(activity, "粘贴 " + PREFIX + "cfg?d=... 配对码", false);
+        input.setSingleLine(false);
+        input.setMinLines(2);
+        input.setMaxLines(4);
+        input.setText(readClipboardCode(activity));
+        LinearLayout wrap = new LinearLayout(activity);
+        int pad = UiKit.dp(activity, 20);
+        wrap.setPadding(pad, UiKit.dp(activity, 12), pad, 0);
+        wrap.addView(input, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        AlertDialog dialog = new AlertDialog.Builder(activity)
+                .setTitle("粘贴电脑端配对码")
+                .setView(wrap)
+                .setPositiveButton("下一步", (d, which) ->
+                        confirmAndImport(activity, input.getText().toString(), "粘贴", callback))
+                .setNegativeButton("取消", null)
+                .show();
+        callback.onDialogShown(dialog);
+    }
+
+    private static String readClipboardCode(Context ctx) {
+        try {
+            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) return "";
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return "";
+            CharSequence text = clip.getItemAt(0).coerceToText(ctx);
+            String s = text == null ? "" : text.toString().trim();
+            return s.regionMatches(true, 0, PREFIX, 0, PREFIX.length()) ? s : "";
+        } catch (RuntimeException e) {
+            AppLog.w(TAG, "读取剪贴板失败", e);
+            return "";
+        }
     }
 }

@@ -19,10 +19,12 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.security.GeneralSecurityException;
 
 /**
- * WebView 下载：同源（wanUrl）地址带 mTLS 客户端证书、固定指纹校验、网桥令牌与 Cookie；
- * 其他地址按普通 HTTPS 下载，不带任何凭据。Android 10+ 存入系统「下载」目录，更低版本存入应用专属目录。
+ * WebView 下载：与 wanUrl 同源（scheme+host+port）的地址带 mTLS 客户端证书、固定指纹校验、网桥令牌与 Cookie；
+ * 其他地址按普通 HTTPS 下载，不带任何凭据。重定向手动跟随（最多 5 次），每一跳重新判断是否同源。
+ * Android 10+ 存入系统「下载」目录，更低版本存入应用专属目录。
  */
 final class DownloadHelper {
     private static final String TAG = "Download";
@@ -40,20 +42,7 @@ final class DownloadHelper {
         new Thread(() -> {
             HttpURLConnection conn = null;
             try {
-                URL url = new URL(urlStr);
-                conn = ConnectionManager.openConnection(app, url, cfg, null);
-                conn.setConnectTimeout(AppConstants.DOWNLOAD_CONNECT_TIMEOUT_MS);
-                conn.setReadTimeout(AppConstants.DOWNLOAD_READ_TIMEOUT_MS);
-                if (cfg.isSameOriginAsWan(Uri.parse(urlStr))) {
-                    String cookies = CookieManager.getInstance().getCookie(urlStr);
-                    if (cookies != null && !cookies.isEmpty()) {
-                        conn.setRequestProperty("Cookie", cookies);
-                    }
-                }
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    throw new IOException("HTTP " + code);
-                }
+                conn = openFollowingRedirects(app, cfg, urlStr);
                 final String savedTo;
                 try (InputStream is = conn.getInputStream()) {
                     savedTo = Build.VERSION.SDK_INT >= 29
@@ -70,6 +59,58 @@ final class DownloadHelper {
                 if (conn != null) conn.disconnect();
             }
         }, "dsh-download").start();
+    }
+
+    /** 关闭自动重定向，手动跟随；返回状态码为 2xx 的连接。 */
+    private static HttpURLConnection openFollowingRedirects(Context app, TunnelConfig cfg, String startUrl)
+            throws IOException, GeneralSecurityException {
+        URL url = new URL(startUrl);
+        for (int hop = 0; hop <= AppConstants.MAX_DOWNLOAD_REDIRECTS; hop++) {
+            boolean sameOrigin = cfg.isSameOriginAsWan(Uri.parse(url.toString()));
+            // openConnection 只对同源地址配置客户端证书、固定指纹与令牌头；非同源一律不带
+            HttpURLConnection conn = ConnectionManager.openConnection(app, url, cfg, null);
+            try {
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(AppConstants.DOWNLOAD_CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(AppConstants.DOWNLOAD_READ_TIMEOUT_MS);
+                if (sameOrigin) {
+                    String cookies = CookieManager.getInstance().getCookie(url.toString());
+                    if (cookies != null && !cookies.isEmpty()) {
+                        conn.setRequestProperty("Cookie", cookies);
+                    }
+                }
+                int code = conn.getResponseCode();
+                if (!isRedirect(code)) {
+                    if (code < 200 || code >= 300) {
+                        throw new IOException("HTTP " + code);
+                    }
+                    return conn;
+                }
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location == null || location.trim().isEmpty()) {
+                    throw new IOException("重定向缺少目标地址 (HTTP " + code + ")");
+                }
+                URL next = new URL(url, location.trim());
+                boolean nextSameOrigin = cfg.isSameOriginAsWan(Uri.parse(next.toString()));
+                AppLog.i(TAG, "下载重定向 #" + (hop + 1) + " (HTTP " + code + ") -> " + originOf(next)
+                        + (nextSameOrigin ? "（同源，继续携带凭据）" : "（非同源，不携带客户端证书、令牌与 Cookie）"));
+                url = next;
+            } catch (IOException | RuntimeException e) {
+                conn.disconnect();
+                throw e;
+            }
+        }
+        throw new IOException("重定向次数超过 " + AppConstants.MAX_DOWNLOAD_REDIRECTS + " 次");
+    }
+
+    private static boolean isRedirect(int code) {
+        return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+    }
+
+    /** 日志只记 scheme://host[:port]，不记路径与查询参数。 */
+    private static String originOf(URL url) {
+        return url.getProtocol() + "://" + url.getHost() + (url.getPort() > 0 ? (":" + url.getPort()) : "");
     }
 
     /** API 29+：写入 MediaStore 的系统「下载」目录。 */

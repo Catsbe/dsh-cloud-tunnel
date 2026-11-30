@@ -35,7 +35,11 @@ final class ConfigOverlayHelper {
 
         void onClearPinRequested();
 
-        void onSaveRequested(TunnelConfig edited);
+        /**
+         * 只回传本页可编辑的三项文本。证书模式、别名、.p12 密码、固定指纹由宿主一律从当前配置取，
+         * 避免设置页打开期间这些字段被别处更新后，用过期草稿覆盖。
+         */
+        void onSaveRequested(String name, String wanUrl, String token);
 
         void onCloseRequested();
     }
@@ -127,7 +131,7 @@ final class ConfigOverlayHelper {
         tvCertStatus.setPadding(dp(10), dp(8), dp(10), dp(8));
         tvCertStatus.setBackground(UiKit.roundRect(activity, "#0F172A", 8, "#334155"));
         certCard.addView(tvCertStatus, UiKit.matchWrap(8, 0, activity));
-        certCard.addView(label(".p12 证书密码（无密码请留空）"));
+        certCard.addView(label(".p12 证书密码（导入或重新加载证书时使用，无密码请留空）"));
         etP12Pass = UiKit.input(activity, "请输入 .p12 证书密码", true);
         certCard.addView(passwordRow(etP12Pass, false));
 
@@ -199,14 +203,9 @@ final class ConfigOverlayHelper {
             UiKit.toast(activity, "请填写 https:// 开头的有效公网地址");
             return;
         }
-        TunnelConfig edited = draft.copy();
         String name = etName.getText().toString().trim();
-        edited.name = name.isEmpty() ? TunnelConfig.DEFAULT_NAME : name;
-        edited.wanUrl = wan;
-        edited.token = etToken.getText().toString().trim();
-        edited.p12Password = etP12Pass.getText().toString();
-        edited.secretsLost = false;
-        host.onSaveRequested(edited);
+        host.onSaveRequested(name.isEmpty() ? TunnelConfig.DEFAULT_NAME : name, wan,
+                etToken.getText().toString().trim());
     }
 
     /** 证书状态可能要访问 KeyChain，放到后台线程读取。 */
@@ -219,7 +218,7 @@ final class ConfigOverlayHelper {
             ClientCertManager.CertIdentity id = ClientCertManager.getIdentity(activity, snapshot);
             final String[] status = describeCert(snapshot, id, ClientCertManager.getLastError());
             mainHandler.post(() -> {
-                if (gen != certStatusGeneration) return;
+                if (gen != certStatusGeneration || activity.isFinishing() || activity.isDestroyed()) return;
                 tvCertStatus.setText(status[0]);
                 tvCertStatus.setTextColor(Color.parseColor(status[1]));
             });

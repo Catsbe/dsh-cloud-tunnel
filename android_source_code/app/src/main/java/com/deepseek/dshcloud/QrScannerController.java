@@ -6,6 +6,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
@@ -13,6 +14,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -40,6 +42,9 @@ final class QrScannerController {
         void onPasteRequested();
 
         void onPickImageRequested();
+
+        /** 扫码页显示/隐藏（宿主据此隐藏悬浮菜单按钮）。 */
+        void onScannerVisibilityChanged(boolean visible);
     }
 
     private final Activity activity;
@@ -48,19 +53,24 @@ final class QrScannerController {
     private FrameLayout overlay;
     private WebView webView;
     private boolean open;
+    private boolean destroyed;
 
     QrScannerController(Activity activity, Listener listener) {
         this.activity = activity;
         this.listener = listener;
     }
 
-    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     View buildView() {
         overlay = new FrameLayout(activity);
         overlay.setBackgroundColor(Color.parseColor("#0B0F19"));
         overlay.setClickable(true);
         overlay.setVisibility(View.GONE);
+        createWebView();
+        return overlay;
+    }
 
+    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
+    private void createWebView() {
         webView = new WebView(activity);
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
@@ -72,6 +82,7 @@ final class QrScannerController {
             @JavascriptInterface
             public void onQrDetected(final String code) {
                 mainHandler.post(() -> {
+                    if (destroyed) return;
                     close();
                     listener.onQrDetected(code);
                 });
@@ -79,17 +90,22 @@ final class QrScannerController {
 
             @JavascriptInterface
             public void onCloseScanner() {
-                mainHandler.post(() -> close());
+                mainHandler.post(() -> {
+                    if (!destroyed) close();
+                });
             }
 
             @JavascriptInterface
             public void onPickQrImage() {
-                mainHandler.post(() -> listener.onPickImageRequested());
+                mainHandler.post(() -> {
+                    if (!destroyed) listener.onPickImageRequested();
+                });
             }
 
             @JavascriptInterface
             public void onPasteManual() {
                 mainHandler.post(() -> {
+                    if (destroyed) return;
                     close();
                     listener.onPasteRequested();
                 });
@@ -117,6 +133,17 @@ final class QrScannerController {
                 AppLog.w(TAG, "已阻止扫码页跳转: " + request.getUrl());
                 return true;
             }
+
+            /** API 26+ 才会回调。所有 WebView 共用渲染进程，这里也必须返回 true 并重建，否则整个 App 会被杀。 */
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                boolean crashed = Build.VERSION.SDK_INT >= 26 && detail != null && detail.didCrash();
+                AppLog.e(TAG, "扫码页 WebView 渲染进程退出 crashed=" + crashed + "，重建扫码页 WebView");
+                if (view == webView && !destroyed) {
+                    recreateWebView();
+                }
+                return true;
+            }
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
@@ -135,7 +162,20 @@ final class QrScannerController {
 
         overlay.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        return overlay;
+    }
+
+    /** 渲染进程退出后：旧 WebView 移除并销毁，换一个新的；扫码页随之关闭。 */
+    private void recreateWebView() {
+        boolean wasOpen = open;
+        open = false;
+        overlay.setVisibility(View.GONE);
+        overlay.removeView(webView);
+        webView.destroy();
+        createWebView();
+        if (wasOpen) {
+            listener.onScannerVisibilityChanged(false);
+            UiKit.toast(activity, "扫码页异常退出，请重新打开");
+        }
     }
 
     boolean isOpen() {
@@ -143,6 +183,7 @@ final class QrScannerController {
     }
 
     void open() {
+        if (destroyed) return;
         String html = readRawText(R.raw.scanner);
         if (html == null) {
             UiKit.toast(activity, "扫码页加载失败，请改用粘贴配对码");
@@ -152,6 +193,7 @@ final class QrScannerController {
         overlay.setVisibility(View.VISIBLE);
         webView.loadDataWithBaseURL(AppConstants.SCANNER_BASE_URL, html, "text/html", "UTF-8", null);
         AppLog.i(TAG, "打开扫码页");
+        listener.onScannerVisibilityChanged(true);
     }
 
     void close() {
@@ -160,10 +202,15 @@ final class QrScannerController {
         webView.evaluateJavascript("try{stopStream();}catch(e){}", null);
         webView.loadUrl("about:blank");
         overlay.setVisibility(View.GONE);
+        listener.onScannerVisibilityChanged(false);
     }
 
     void destroy() {
-        close();
+        if (destroyed) return;
+        open = false;
+        destroyed = true;
+        mainHandler.removeCallbacksAndMessages(null);
+        overlay.removeView(webView);
         webView.destroy();
     }
 
@@ -191,12 +238,14 @@ final class QrScannerController {
                 final String js = "decodeImageDataUrl('data:image/png;base64,"
                         + Base64.encodeToString(png.toByteArray(), Base64.NO_WRAP) + "')";
                 mainHandler.post(() -> {
-                    if (open) webView.evaluateJavascript(js, null);
+                    if (open && !destroyed) webView.evaluateJavascript(js, null);
                 });
             } catch (IOException | RuntimeException e) {
                 AppLog.w(TAG, "读取二维码图片失败", e);
                 final String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                mainHandler.post(() -> UiKit.toast(activity, "读取二维码图片失败: " + msg));
+                mainHandler.post(() -> {
+                    if (!destroyed) UiKit.toast(activity, "读取二维码图片失败: " + msg);
+                });
             }
         }, "dsh-qr-image").start();
     }

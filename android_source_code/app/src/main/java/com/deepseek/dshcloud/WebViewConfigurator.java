@@ -6,11 +6,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.net.http.SslError;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.webkit.ClientCertRequest;
 import android.webkit.CookieManager;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -56,6 +58,15 @@ final class WebViewConfigurator {
         void onSameOriginPermissionRequest(PermissionRequest request);
 
         void onDownloadRequested(String url, String contentDisposition, String mimeType);
+
+        /** 主线程：该 WebView 的渲染进程已退出，宿主必须把它移出视图树并 destroy，不能再使用。 */
+        void onRenderProcessGone(WebView deadView);
+    }
+
+    /** 连接层错误（证书/令牌/电脑不在线）才弹阻塞遮罩并标记页面失败；其他 HTTP 错误只记日志。 */
+    static boolean isConnectionLayerError(int code) {
+        return code == 400 || code == 401 || code == 495 || code == 496
+                || code == 502 || code == 503 || code == 504;
     }
 
     private WebViewConfigurator() {
@@ -167,10 +178,27 @@ final class WebViewConfigurator {
                 if (request == null || !request.isForMainFrame() || response == null) return;
                 int code = response.getStatusCode();
                 AppLog.w(TAG, "主框架 HTTP 错误: " + code + " url=" + stripQuery(request.getUrl()));
+                if (!isConnectionLayerError(code)) {
+                    return; // 业务页面自己的 404/500 等交给网页展示，不弹阻塞遮罩
+                }
                 TunnelConfig cfg = host.currentConfig();
                 ConnectionManager.CheckResult r = new ConnectionManager.CheckResult();
                 ConnectionManager.describeHttpFailure(code, cfg != null ? cfg : new TunnelConfig(), r);
                 host.onMainFrameError(r.title, r.detail);
+            }
+
+            /** API 26+ 才会回调：返回 true 表示由 App 处理（否则系统会杀掉整个进程），宿主负责销毁并重建 WebView。 */
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                boolean crashed = false;
+                int priority = -1;
+                if (Build.VERSION.SDK_INT >= 26 && detail != null) {
+                    crashed = detail.didCrash();
+                    priority = detail.rendererPriorityAtExit();
+                }
+                AppLog.e(TAG, "主 WebView 渲染进程已退出: crashed=" + crashed + " rendererPriorityAtExit=" + priority);
+                host.onRenderProcessGone(view);
+                return true;
             }
 
             @Override

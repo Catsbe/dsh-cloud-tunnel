@@ -4,8 +4,6 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -14,27 +12,27 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.security.KeyChain;
 import android.util.TypedValue;
-import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebView;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import java.io.IOException;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -45,7 +43,7 @@ import java.util.Map;
  * 配对导入在 {@link PairingImporter}；证书与指纹在 {@link ClientCertManager}。
  */
 public class MainActivity extends Activity implements ConnectionManager.Host, WebViewConfigurator.Host,
-        ConfigOverlayHelper.Host, QrScannerController.Listener, PairingImporter.Callback {
+        ConfigOverlayHelper.Host, QrScannerController.Listener, PairingImporter.Callback, StatusOverlay.Actions {
 
     private static final String TAG = "Main";
     private static final int REQ_PICK_P12 = 1001;
@@ -62,23 +60,23 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
     private static boolean processDiagnosticsLogged;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final List<AlertDialog> openDialogs = new ArrayList<>();
     private TunnelConfig config;
     private ConnectionManager connection;
     private ConfigOverlayHelper settings;
     private QrScannerController scanner;
     private FloatingMenuButton menuButton;
+    private StatusOverlay status;
 
+    private FrameLayout rootLayout;
     private WebView webView;
-    private View statusOverlay;
-    private ProgressBar pbStatus;
-    private TextView tvStatusTitle;
-    private TextView tvStatusDetail;
-    private Button btnStatusRetry;
     private View settingsView;
     private boolean settingsOpen;
 
     /** 页面处于加载失败或从未加载的状态：健康检查成功后据此决定是否按原路径重新加载。 */
     private volatile boolean pageLoadFailed = true;
+    /** 粘性的「强制重新鉴权并加载」意图：每次请求合并进来，只有真正执行加载后才清零（只在主线程读写）。 */
+    private boolean pendingForceReload;
     private boolean activityResumed;
     private boolean firstResumeHandled;
     /** 最近一次成功访问的同源路径（含查询与片段），重连时按原路径恢复。 */
@@ -87,6 +85,8 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
     private ValueCallback<Uri[]> fileUploadCallback;
     private PermissionRequest pendingWebPermission;
     private long lastBackPressAt;
+    private long rendererWindowStart;
+    private int rendererRecreates;
 
     // ======================== 生命周期 ========================
 
@@ -99,21 +99,23 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
             processDiagnosticsLogged = true;
             AppLog.logStartupInfo(this);
             final Context app = getApplicationContext();
-            new Thread(() -> AppLog.logHistoricalExitReasons(app), "dsh-exit-info").start();
+            new Thread(() -> {
+                TunnelConfig.cleanupLegacyDataOnce(app);
+                AppLog.logHistoricalExitReasons(app);
+            }, "dsh-startup-diag").start();
         }
 
         config = TunnelConfig.load(this);
         connection = new ConnectionManager(this, this);
         buildUi();
-        WebViewConfigurator.configure(webView, this);
         connection.startNetworkWatch();
 
         if (config.secretsLost) {
-            new AlertDialog.Builder(this)
+            track(new AlertDialog.Builder(this)
                     .setTitle("需要重新配对")
                     .setMessage("安全存储中的连接令牌或证书密码无法解密（系统密钥可能已被清除），已自动清除。\n请重新扫描电脑端二维码，并重新导入 .p12 证书。")
                     .setPositiveButton("知道了", null)
-                    .show();
+                    .show());
         }
         if (config.isComplete()) {
             requestConnect(true, true, "启动");
@@ -155,106 +157,123 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
     @Override
     protected void onDestroy() {
         AppLog.i(TAG, "界面销毁");
+        mainHandler.removeCallbacksAndMessages(null);
+        dismissAllDialogs();
+        if (fileUploadCallback != null) {
+            fileUploadCallback.onReceiveValue(null);
+            fileUploadCallback = null;
+        }
+        if (pendingWebPermission != null) {
+            pendingWebPermission.deny();
+            pendingWebPermission = null;
+        }
         scanner.destroy();
-        connection.shutdown();
+        connection.shutdown(); // 丢弃进行中的连接结果并注销网络回调
+        destroyMainWebView();
         super.onDestroy();
+    }
+
+    /** 异步回调（后台线程 post 回来的结果）在界面已关闭时一律不再操作界面。 */
+    private boolean isGone() {
+        return isFinishing() || isDestroyed();
     }
 
     private void handlePairingIntent(Intent intent) {
         Uri data = intent != null ? intent.getData() : null;
         if (data != null && AppConstants.PAIRING_SCHEME.equalsIgnoreCase(data.getScheme())) {
-            PairingImporter.confirmAndImport(this, data.toString(), "外部链接", config, this);
+            PairingImporter.confirmAndImport(this, data.toString(), "外部链接", this);
         }
     }
 
     // ======================== 界面 ========================
 
     private void buildUi() {
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.parseColor("#0F172A"));
-        root.setFitsSystemWindows(true);
+        rootLayout = new FrameLayout(this);
+        rootLayout.setBackgroundColor(Color.parseColor("#0F172A"));
+        rootLayout.setFitsSystemWindows(true);
 
-        webView = new WebView(this);
-        root.addView(webView, matchParent());
+        createMainWebView();
 
-        statusOverlay = buildStatusOverlay();
-        statusOverlay.setVisibility(View.GONE);
-        root.addView(statusOverlay, matchParent());
+        status = new StatusOverlay(this);
+        rootLayout.addView(status.build(this), matchParent());
 
-        menuButton = new FloatingMenuButton(this, root, this::showMenu);
+        menuButton = new FloatingMenuButton(this, rootLayout, this::showMenu);
         menuButton.attach();
 
         settings = new ConfigOverlayHelper(this, this);
         settingsView = settings.build();
         settingsView.setVisibility(View.GONE);
-        root.addView(settingsView, matchParent());
+        rootLayout.addView(settingsView, matchParent());
 
         scanner = new QrScannerController(this, this);
-        root.addView(scanner.buildView(), matchParent());
+        rootLayout.addView(scanner.buildView(), matchParent());
 
-        setContentView(root);
+        setContentView(rootLayout);
     }
 
-    private View buildStatusOverlay() {
-        FrameLayout wrap = new FrameLayout(this);
-        wrap.setBackgroundColor(Color.parseColor("#EE0F172A"));
-        wrap.setClickable(true);
+    /** 主 WebView 总在最底层（下标 0），渲染进程退出后可整体重建。 */
+    private void createMainWebView() {
+        webView = new WebView(this);
+        rootLayout.addView(webView, 0, matchParent());
+        WebViewConfigurator.configure(webView, this);
+    }
 
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(20), dp(22), dp(20), dp(20));
-        card.setBackground(UiKit.roundRect(this, "#1E293B", 16, "#334155"));
+    private void destroyMainWebView() {
+        if (webView == null) return;
+        rootLayout.removeView(webView);
+        webView.destroy();
+        webView = null;
+    }
 
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        pbStatus = new ProgressBar(this);
-        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(dp(24), dp(24));
-        pbLp.rightMargin = dp(12);
-        top.addView(pbStatus, pbLp);
-        tvStatusTitle = UiKit.text(this, "", "#F8FAFC", 17, true);
-        top.addView(tvStatusTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        card.addView(top);
+    private AlertDialog track(AlertDialog dialog) {
+        Iterator<AlertDialog> it = openDialogs.iterator();
+        while (it.hasNext()) {
+            if (!it.next().isShowing()) it.remove();
+        }
+        openDialogs.add(dialog);
+        return dialog;
+    }
 
-        tvStatusDetail = UiKit.text(this, "", "#CBD5E1", 13, false);
-        tvStatusDetail.setLineSpacing(dp(4), 1f);
-        tvStatusDetail.setPadding(0, dp(12), 0, dp(16));
-        tvStatusDetail.setTextIsSelectable(true);
-        card.addView(tvStatusDetail);
+    private void dismissAllDialogs() {
+        for (AlertDialog d : openDialogs) {
+            if (d.isShowing()) d.dismiss();
+        }
+        openDialogs.clear();
+        trustDialog = null;
+    }
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        btnStatusRetry = UiKit.button(this, "🔄 重试", "#2563EB", "#FFFFFF");
-        btnStatusRetry.setOnClickListener(v -> requestConnect(true, true, "用户点击重试"));
-        row.addView(btnStatusRetry, UiKit.weighted(8, this));
-        Button btnSettings = UiKit.button(this, "⚙️ 设置", "#334155", "#F8FAFC");
-        btnSettings.setOnClickListener(v -> openSettings());
-        row.addView(btnSettings, UiKit.weighted(0, this));
-        card.addView(row);
-
-        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
-        cardLp.leftMargin = dp(20);
-        cardLp.rightMargin = dp(20);
-        wrap.addView(card, cardLp);
-        return wrap;
+    @Override
+    public void onDialogShown(AlertDialog dialog) {
+        track(dialog);
     }
 
     private void showStatus(boolean busy, String title, String detail, boolean showRetry) {
-        pbStatus.setVisibility(busy ? View.VISIBLE : View.GONE);
-        tvStatusTitle.setText(title);
-        tvStatusDetail.setText(detail);
-        btnStatusRetry.setVisibility(showRetry ? View.VISIBLE : View.GONE);
-        statusOverlay.setVisibility(View.VISIBLE);
-    }
-
-    private void hideStatus() {
-        statusOverlay.setVisibility(View.GONE);
+        status.show(busy, title, detail, showRetry);
     }
 
     private void showNotConfigured() {
         menuButton.setStatus(COLOR_FAIL, "未配对");
         showStatus(false, "尚未配对电脑", "请点「设置」扫描电脑端「手机远程连接」二维码，或粘贴配对码。", false);
+    }
+
+    @Override
+    public void onRetryClicked() {
+        requestConnect(true, true, "用户点击重试");
+    }
+
+    @Override
+    public void onSettingsClicked() {
+        openSettings();
+    }
+
+    /** 设置页或扫码页显示时隐藏悬浮菜单按钮，避免盖住它们右上角的「返回」。 */
+    private void updateMenuButtonVisibility() {
+        menuButton.setVisible(!settingsOpen && !scanner.isOpen());
+    }
+
+    @Override
+    public void onScannerVisibilityChanged(boolean visible) {
+        updateMenuButtonVisibility();
     }
 
     private void showMenu() {
@@ -269,7 +288,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
         header.setLineSpacing(dp(3), 1f);
 
         String[] items = {"🔄 重新连接", "↻ 刷新当前页面", "🏠 返回 DSH 首页", "⚙️ 连接设置与证书", "📄 导出诊断日志"};
-        new AlertDialog.Builder(this)
+        track(new AlertDialog.Builder(this)
                 .setCustomTitle(header)
                 .setItems(items, (d, which) -> {
                     switch (which) {
@@ -277,7 +296,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
                             requestConnect(true, true, "菜单-重新连接");
                             break;
                         case 1:
-                            if (pageLoadFailed) {
+                            if (pageLoadFailed || webView == null) {
                                 requestConnect(true, true, "菜单-刷新（页面处于失败状态）");
                             } else {
                                 AppLog.i(TAG, "菜单：刷新当前页面");
@@ -299,21 +318,32 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
                     }
                 })
                 .setNegativeButton("关闭", null)
-                .show();
+                .show());
     }
 
     private void openSettings() {
         settings.bind(config);
         settingsOpen = true;
         settingsView.setVisibility(View.VISIBLE);
+        updateMenuButtonVisibility();
     }
 
     private void closeSettings() {
         settingsOpen = false;
         settingsView.setVisibility(View.GONE);
+        updateMenuButtonVisibility();
         if (!config.isComplete()) {
             showNotConfigured();
         }
+    }
+
+    /** 固定指纹被更换/清除或服务器变更时，清掉 WebView 记住的 SSL 放行/拒绝决定与客户端证书选择。 */
+    private void resetWebViewTrust(String why) {
+        if (webView != null) {
+            webView.clearSslPreferences();
+        }
+        WebView.clearClientCertPreferences(null);
+        AppLog.i(TAG, "已清除 WebView 的 SSL 决定与客户端证书选择: " + why);
     }
 
     // ======================== 连接（唯一入口） ========================
@@ -323,7 +353,8 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
             showNotConfigured();
             return;
         }
-        connection.connect(config.copy(), forceReload, showProgress, reason);
+        pendingForceReload |= forceReload;
+        connection.connect(config.copy(), pendingForceReload, showProgress, reason);
     }
 
     @Override
@@ -336,15 +367,17 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
 
     @Override
     public void onConnectSucceeded(int generation, boolean reload, List<String> cookies, long latencyMs) {
+        if (isGone()) return;
         menuButton.setStatus(COLOR_OK, latencyMs + "ms");
-        hideStatus();
-        if (reload || pageLoadFailed) {
+        status.hide();
+        if (reload || pageLoadFailed || pendingForceReload) {
             loadWebUi(cookies);
         }
     }
 
     @Override
     public void onConnectFailed(int generation, ConnectionManager.CheckResult result) {
+        if (isGone()) return;
         menuButton.setStatus(COLOR_FAIL, "未连接");
         showStatus(false, result.title, result.detail, true);
         if (!result.untrustedFingerprint.isEmpty()) {
@@ -359,6 +392,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
 
     @Override
     public void onDefaultNetworkChanged(boolean available) {
+        if (isGone()) return;
         if (!available) {
             menuButton.setStatus(COLOR_FAIL, "无网络");
             return;
@@ -370,25 +404,18 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
 
     /** 按原路径加载 WebUI：先写入网桥会话 Cookie，主文档请求再带上网桥令牌头。 */
     private void loadWebUi(List<String> cookies) {
+        if (webView == null) return;
         ConnectionManager.applyCookies(config.getNormalizedWanUrl(), cookies);
-        String basePath = config.getWanBasePath();
-        String path = lastWanPath.isEmpty() ? (basePath + "/") : lastWanPath;
+        String path = lastWanPath.isEmpty() ? (config.getWanBasePath() + "/") : lastWanPath;
         Map<String, String> headers = new HashMap<>();
         if (!config.token.isEmpty()) {
             headers.put(AppConstants.HEADER_BRIDGE_TOKEN, config.token);
         }
         pageLoadFailed = false;
-        int cut = indexOfAny(path, '?', '#');
-        AppLog.i(TAG, "加载 WebUI: " + config.getWanOrigin() + (cut >= 0 ? path.substring(0, cut) : path));
-        webView.loadUrl(config.getWanOrigin() + path, headers);
-    }
-
-    private static int indexOfAny(String s, char a, char b) {
-        int ia = s.indexOf(a);
-        int ib = s.indexOf(b);
-        if (ia < 0) return ib;
-        if (ib < 0) return ia;
-        return Math.min(ia, ib);
+        pendingForceReload = false;
+        String url = config.getWanOrigin() + path;
+        AppLog.i(TAG, "加载 WebUI: " + WebViewConfigurator.stripQuery(Uri.parse(url)));
+        webView.loadUrl(url, headers);
     }
 
     // ======================== WebView 回调 ========================
@@ -402,7 +429,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
     public void onMainFramePageFinished(String url) {
         if (isWanUrl(url) && !pageLoadFailed) {
             rememberPath(url);
-            hideStatus();
+            status.hide();
         }
     }
 
@@ -431,7 +458,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
         if (trustDialog != null && trustDialog.isShowing()) return;
         final String expectedWan = config.getNormalizedWanUrl();
         AppLog.i(TAG, "弹出首次信任确认: host=" + host + " fp=" + fingerprint);
-        trustDialog = new AlertDialog.Builder(this)
+        trustDialog = track(new AlertDialog.Builder(this)
                 .setTitle("首次连接：确认服务器证书")
                 .setMessage("服务器 " + host + " 的 HTTPS 证书不受系统信任（自签名证书常见）。\n\nSHA-256 指纹：\n" + fingerprint
                         + "\n\n请与服务器上的证书指纹核对一致后再信任。信任后会固定此指纹，以后证书变化将拒绝连接。")
@@ -444,13 +471,17 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
                     config.pinnedSha256 = fingerprint;
                     config.save(this);
                     AppLog.i(TAG, "用户确认信任并固定服务器证书指纹: " + fingerprint);
+                    resetWebViewTrust("固定新指纹");
+                    if (settingsOpen) {
+                        settings.bindCert(config); // 设置页开着时同步刷新，避免显示过期的指纹状态
+                    }
                     requestConnect(true, true, "首次信任证书");
                 })
                 .setNegativeButton("不信任", (d, w) -> {
                     AppLog.w(TAG, "用户拒绝信任服务器证书: " + fingerprint);
                     showStatus(false, "服务器证书未被信任", "已取消连接。\nSHA-256: " + fingerprint, true);
                 })
-                .show();
+                .show());
     }
 
     @Override
@@ -464,6 +495,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
 
     @Override
     public void onClientCertUnavailable(String host, int port, String error) {
+        if (isGone()) return;
         pageLoadFailed = true;
         showStatus(false, "需要 mTLS 客户端证书", "服务器 " + host + ":" + port + " 要求客户端证书。\n"
                 + (error.isEmpty() ? "请先在「设置」中导入 .p12 证书。" : error), true);
@@ -471,7 +503,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
 
     @Override
     public void onPairingLink(String link) {
-        PairingImporter.confirmAndImport(this, link, "网页链接", config, this);
+        PairingImporter.confirmAndImport(this, link, "网页链接", this);
     }
 
     @Override
@@ -510,6 +542,33 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
         DownloadHelper.download(this, config.copy(), url, contentDisposition, mimeType);
     }
 
+    /** 渲染进程退出：移除并销毁旧 WebView、重建后走统一入口强制重新加载；1 分钟内超过 3 次则停下等用户重试。 */
+    @Override
+    public void onRenderProcessGone(WebView deadView) {
+        if (deadView != webView) {
+            AppLog.w(TAG, "收到非当前主 WebView 的渲染进程退出回调，忽略");
+            return;
+        }
+        destroyMainWebView();
+        if (isGone()) return;
+        createMainWebView();
+        pageLoadFailed = true;
+        long now = SystemClock.elapsedRealtime();
+        if (now - rendererWindowStart > AppConstants.RENDERER_CRASH_WINDOW_MS) {
+            rendererWindowStart = now;
+            rendererRecreates = 0;
+        }
+        rendererRecreates++;
+        AppLog.w(TAG, "已重建主 WebView（窗口内第 " + rendererRecreates + " 次）");
+        if (rendererRecreates > AppConstants.RENDERER_MAX_RECREATES) {
+            menuButton.setStatus(COLOR_FAIL, "页面崩溃");
+            showStatus(false, "网页渲染进程反复退出",
+                    "短时间内已自动恢复多次仍然退出，已停止自动重试。请点「重试」，若仍失败请导出诊断日志。", true);
+            return;
+        }
+        requestConnect(true, true, "WebView 渲染进程退出后重建");
+    }
+
     private boolean isWanUrl(String url) {
         return url != null && config.isSameOriginAsWan(Uri.parse(url));
     }
@@ -527,9 +586,11 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
 
     @Override
     public void onPairingSaved(TunnelConfig saved, boolean serverChanged) {
+        if (isGone()) return;
         config = saved;
         if (serverChanged) {
             lastWanPath = "";
+            resetWebViewTrust("配对导入更换了服务器");
         }
         ClientCertManager.invalidate();
         if (settingsOpen) {
@@ -540,43 +601,12 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
 
     @Override
     public void onQrDetected(String code) {
-        PairingImporter.confirmAndImport(this, code, "扫码", config, this);
+        PairingImporter.confirmAndImport(this, code, "扫码", this);
     }
 
     @Override
     public void onPasteRequested() {
-        final EditText input = UiKit.input(this, "粘贴 dsh-tunnel://cfg?d=... 配对码", false);
-        input.setSingleLine(false);
-        input.setMinLines(2);
-        input.setMaxLines(4);
-        input.setText(readClipboardPairingCode());
-        LinearLayout wrap = new LinearLayout(this);
-        wrap.setPadding(dp(20), dp(12), dp(20), 0);
-        wrap.addView(input, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        new AlertDialog.Builder(this)
-                .setTitle("粘贴电脑端配对码")
-                .setView(wrap)
-                .setPositiveButton("下一步", (d, w) ->
-                        PairingImporter.confirmAndImport(this, input.getText().toString(), "粘贴", config, this))
-                .setNegativeButton("取消", null)
-                .show();
-    }
-
-    private String readClipboardPairingCode() {
-        try {
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm == null || !cm.hasPrimaryClip()) return "";
-            ClipData clip = cm.getPrimaryClip();
-            if (clip == null || clip.getItemCount() == 0) return "";
-            CharSequence text = clip.getItemAt(0).coerceToText(this);
-            String s = text == null ? "" : text.toString().trim();
-            String prefix = AppConstants.PAIRING_SCHEME + "://";
-            return s.regionMatches(true, 0, prefix, 0, prefix.length()) ? s : "";
-        } catch (RuntimeException e) {
-            AppLog.w(TAG, "读取剪贴板失败", e);
-            return "";
-        }
+        PairingImporter.showPasteDialog(this, this);
     }
 
     @Override
@@ -622,6 +652,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
             final ClientCertManager.CertIdentity id = ClientCertManager.getIdentity(app, candidate);
             final String err = ClientCertManager.getLastError();
             mainHandler.post(() -> {
+                if (isGone()) return;
                 if (id != null) {
                     applyCertChange(candidate);
                     toast("证书解锁成功: " + id.subjectCn);
@@ -635,6 +666,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
     @Override
     public void onSystemCertRequested() {
         KeyChain.choosePrivateKeyAlias(this, alias -> mainHandler.post(() -> {
+            if (isGone()) return;
             if (alias == null || alias.isEmpty()) {
                 toast("未选择系统证书");
                 return;
@@ -649,31 +681,51 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
 
     @Override
     public void onClearPinRequested() {
-        new AlertDialog.Builder(this)
+        track(new AlertDialog.Builder(this)
                 .setTitle("清除已固定的服务器证书指纹？")
                 .setMessage("清除后，若服务器证书不受系统信任，下次连接会重新请你确认指纹。只在确认服务器更换了证书时才需要这样做。")
                 .setPositiveButton("清除", (d, w) -> {
                     config.pinnedSha256 = "";
                     config.save(this);
                     AppLog.i(TAG, "用户清除了已固定的服务器证书指纹");
+                    resetWebViewTrust("清除固定指纹");
                     settings.bindCert(config);
                 })
                 .setNegativeButton("取消", null)
-                .show();
+                .show());
     }
 
+    /**
+     * 只取设置页的名称、地址、令牌；证书模式、别名、.p12 密码、固定指纹一律从当前配置取。
+     * 改到另一台服务器且令牌框没改动时，按配对导入的规则清空旧令牌。
+     */
     @Override
-    public void onSaveRequested(TunnelConfig edited) {
-        boolean serverChanged = !edited.sameServerAs(config);
+    public void onSaveRequested(String name, String wanUrl, String token) {
+        TunnelConfig next = config.copy();
+        next.name = name;
+        next.wanUrl = wanUrl;
+        next.token = token;
+        boolean serverChanged = !next.sameServerAs(config);
         if (serverChanged) {
-            edited.pinnedSha256 = "";
+            next.pinnedSha256 = "";
             lastWanPath = "";
+            if (config.isComplete() && !token.isEmpty() && token.equals(config.token)) {
+                next.token = "";
+                AppLog.w(TAG, "设置页更换了服务器且令牌未改动，已清空旧令牌");
+                toast("已更换服务器：旧令牌已清空，请扫码配对获取新服务器的令牌");
+            }
         }
-        if (!edited.save(this)) {
+        if (!next.token.isEmpty()) {
+            next.secretsLost = false;
+        }
+        if (!next.save(this)) {
             toast("安全存储失败：令牌/密码仅本次有效（详见诊断日志）");
         }
-        config = edited;
+        config = next;
         ClientCertManager.invalidate();
+        if (serverChanged) {
+            resetWebViewTrust("设置页更换了服务器");
+        }
         AppLog.i(TAG, "设置页保存配置，服务器变更=" + serverChanged);
         closeSettings();
         requestConnect(true, true, "设置已保存");
@@ -703,6 +755,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
             try {
                 final ClientCertManager.CertIdentity id = ClientCertManager.importP12(app, uri, password);
                 mainHandler.post(() -> {
+                    if (isGone()) return;
                     TunnelConfig candidate = config.copy();
                     candidate.certMode = TunnelConfig.CERT_P12;
                     candidate.p12Password = password;
@@ -712,7 +765,9 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
             } catch (IOException | RuntimeException e) {
                 AppLog.w(TAG, "导入 .p12 失败: " + e.getMessage());
                 final String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                mainHandler.post(() -> promptP12Password(uri, msg));
+                mainHandler.post(() -> {
+                    if (!isGone()) promptP12Password(uri, msg);
+                });
             }
         }, "dsh-p12-import").start();
     }
@@ -724,13 +779,13 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
         wrap.setPadding(dp(20), dp(8), dp(20), 0);
         wrap.addView(input, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        new AlertDialog.Builder(this)
+        track(new AlertDialog.Builder(this)
                 .setTitle("导入 .p12 证书失败")
                 .setMessage(errMsg)
                 .setView(wrap)
                 .setPositiveButton("用此密码重试", (d, w) -> importP12(uri, input.getText().toString()))
                 .setNegativeButton("取消", null)
-                .show();
+                .show());
     }
 
     // ======================== 日志导出 ========================
@@ -742,20 +797,6 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
         intent.putExtra(Intent.EXTRA_TITLE, "dsh-cloud-log-"
                 + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".txt");
         startForResult(intent, REQ_EXPORT_LOG);
-    }
-
-    private void exportLogs(final Uri target) {
-        final Context app = getApplicationContext();
-        new Thread(() -> {
-            try {
-                AppLog.exportTo(app, target);
-                mainHandler.post(() -> toast("诊断日志已导出"));
-            } catch (IOException | RuntimeException e) {
-                AppLog.w(TAG, "导出诊断日志失败", e);
-                final String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-                mainHandler.post(() -> toast("导出失败: " + msg));
-            }
-        }, "dsh-log-export").start();
     }
 
     // ======================== 系统回调 ========================
@@ -789,7 +830,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
         } else if (requestCode == REQ_PICK_QR_IMAGE) {
             scanner.decodeImage(uri);
         } else if (requestCode == REQ_EXPORT_LOG) {
-            exportLogs(uri);
+            AppLog.exportAsync(this, uri);
         }
     }
 
@@ -824,7 +865,7 @@ public class MainActivity extends Activity implements ConnectionManager.Host, We
             closeSettings();
             return;
         }
-        if (statusOverlay.getVisibility() != View.VISIBLE && webView.canGoBack()) {
+        if (!status.isVisible() && webView != null && webView.canGoBack()) {
             webView.goBack();
             return;
         }
