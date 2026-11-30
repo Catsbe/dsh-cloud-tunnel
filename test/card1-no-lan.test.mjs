@@ -21,8 +21,10 @@ test("bridge is not reachable on a non-loopback interface even if old config ena
 });
 
 test("LAN toggle admin route no longer exists", async () => {
+  assert.equal(h.routes.some((r) => r.path === "/api/cloud-tunnel/lan-toggle"), false,
+    "route /api/cloud-tunnel/lan-toggle must not be registered");
   const r = await h.adminPost("/api/cloud-tunnel/lan-toggle", { lanDirectEnabled: true });
-  assert.equal(r.status, 404, "route /api/cloud-tunnel/lan-toggle must not be registered");
+  assert.equal(r.body && r.body.upstream, true, "request must fall through to the DSH WebUI, not a plugin handler");
 });
 
 test("status API exposes no LAN fields", async () => {

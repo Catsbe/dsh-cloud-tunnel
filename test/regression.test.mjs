@@ -106,6 +106,6 @@ test("admin route rejects when DSH connection.admit rejects", async () => {
     const r = await h.adminGet("/api/cloud-tunnel/status");
     assert.equal(r.status, 401);
   } finally {
-    h.setAdmit(() => ({}));
+    h.resetAdmit();
   }
 });

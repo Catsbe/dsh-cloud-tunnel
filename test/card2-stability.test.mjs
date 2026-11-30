@@ -126,6 +126,9 @@ test("changing the bridge port closes open WebSockets and listens on the new por
 });
 
 test("bridge follows DSH when its webServer restarts on a new port", async () => {
+  assert.ok(await canConnect("127.0.0.1", h.localPort), "precondition: the bridge must already be up before DSH restarts");
+  const before = await bridgeRequest(h.localPort, { path: "/before-restart", headers: { "X-DSH-Bridge-Token": h.token } });
+  assert.equal(before.json && before.json.upstreamId, "u1", "precondition: bridge proxies to the first DSH port");
   await h.reinject("u2");
   await sleep(200);
   const r = await bridgeRequest(h.localPort, { path: "/after-restart", headers: { "X-DSH-Bridge-Token": h.token } });

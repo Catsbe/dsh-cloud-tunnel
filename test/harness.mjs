@@ -1,8 +1,12 @@
 // Test harness: loads the plugin against a fake DSH host, without installing it into DSH.
 //
 // - A temp DSH_HOME holds a fake `.credentials.yaml` (browser-session secret) and the plugin config.
-// - A fake upstream "DSH WebUI" echoes requests as JSON and accepts raw Upgrade requests (echo socket).
-// - A fake cordis `ctx` / `webServer` collects registered admin routes; an admin HTTP server dispatches to them.
+// - A fake "DSH webServer" plays both roles of the real one: it serves the routes the plugin registers
+//   (e.g. /api/cloud-tunnel/status) and answers everything else like the DSH WebUI (JSON echo), and it
+//   accepts raw Upgrade requests (echo socket).
+// - `connection.admit(req)` mimics DSH: loopback Host required, then either a valid `dsh-auth-*` cookie
+//   (HMAC with the browser-session secret, same format the plugin mints) or the test-only header
+//   `x-harness-admin: owner` → `{ peer }`; otherwise `{ rejection: 401 }` (403 for a foreign Host).
 // - The SSH tunnel is never started: config.enabled is false and serverHost is empty unless a test overrides it.
 //
 // DSH_HOME is read when index.js is first imported, so each test file must call startPlugin() once
@@ -13,7 +17,7 @@ import { connect as netConnect, createServer as createNetServer } from "node:net
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir, networkInterfaces } from "node:os";
 import { join, dirname } from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -22,6 +26,11 @@ export const TEST_TOKEN = "test-bridge-token-0123456789abcdefghijklmnop";
 
 function b64url(buf) {
   return Buffer.from(buf).toString("base64").replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
+}
+
+function b64urlDecode(str) {
+  const b64 = String(str || "").replaceAll("-", "+").replaceAll("_", "/");
+  return Buffer.from(b64 + "=".repeat((4 - (b64.length % 4)) % 4), "base64");
 }
 
 export function getFreePort() {
@@ -44,10 +53,28 @@ export function firstNonLoopbackIpv4() {
   return null;
 }
 
-function startFakeUpstream(id = "u1") {
+function parseCookieHeader(header) {
+  const map = new Map();
+  for (const part of String(header || "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) map.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
+  }
+  return map;
+}
+
+function startFakeDshWebServer(id, routes) {
   return new Promise((resolve) => {
     const upgrades = [];
     const srv = createServer((req, res) => {
+      const path = (req.url || "/").split("?")[0];
+      const route = routes.find((r) => r.path === path);
+      if (route) {
+        Promise.resolve(route.handler(req, res)).catch((err) => {
+          if (!res.headersSent) res.writeHead(500);
+          res.end(String((err && err.stack) || err));
+        });
+        return;
+      }
       let body = "";
       req.on("data", (c) => { body += c; });
       req.on("end", () => {
@@ -61,26 +88,14 @@ function startFakeUpstream(id = "u1") {
       socket.on("data", (d) => socket.write(d)); // echo
       socket.on("error", () => {});
     });
-    srv.listen(0, "127.0.0.1", () => resolve({ srv, port: srv.address().port, upgrades }));
+    srv.listen(0, "127.0.0.1", () => resolve({ srv, port: srv.address().port, upgrades, id }));
   });
 }
 
-function startAdminServer(routes) {
-  return new Promise((resolve) => {
-    const srv = createServer((req, res) => {
-      const path = (req.url || "/").split("?")[0];
-      const route = routes.find((r) => r.path === path);
-      if (!route) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "no such route (harness)" }));
-        return;
-      }
-      Promise.resolve(route.handler(req, res)).catch((err) => {
-        if (!res.headersSent) res.writeHead(500);
-        res.end(String(err && err.stack || err));
-      });
-    });
-    srv.listen(0, "127.0.0.1", () => resolve({ srv, port: srv.address().port }));
+async function closeServer(srv) {
+  await new Promise((r) => {
+    srv.close(() => r());
+    if (typeof srv.closeAllConnections === "function") srv.closeAllConnections();
   });
 }
 
@@ -93,13 +108,15 @@ function startAdminServer(routes) {
 export async function startPlugin(opts = {}) {
   const dshHome = mkdtempSync(join(tmpdir(), "dsh-ct-test-"));
   process.env.DSH_HOME = dshHome;
+  const credPath = join(dshHome, ".credentials.yaml");
 
-  const secret = randomBytes(32);
-  writeFileSync(
-    join(dshHome, ".credentials.yaml"),
-    `client-connection/browser-session:\n  secret: "${b64url(secret)}"\n`,
+  let dshSecret = randomBytes(32);
+  const writeSecretFile = () => writeFileSync(
+    credPath,
+    `client-connection/browser-session:\n  secret: "${b64url(dshSecret)}"\n`,
     "utf8"
   );
+  writeSecretFile();
 
   const localPort = await getFreePort();
   const initialConfig = {
@@ -120,14 +137,40 @@ export async function startPlugin(opts = {}) {
     writeFileSync(join(dshHome, "cloud-tunnel-config.json"), JSON.stringify(initialConfig, null, 2), "utf8");
   }
 
-  let upstream = await startFakeUpstream("u1");
-  const oldUpstreams = [];
   const routes = [];
+  let upstream = await startFakeDshWebServer("u1", routes);
   const disposers = [];
   let webDisposers = [];
   let injectCb = null;
-  let admitImpl = () => ({});
-  const connection = { admit: (req) => admitImpl(req) };
+
+  function hasValidDshCookie(req) {
+    const authority = `127.0.0.1:${upstream.port}`;
+    const name = "dsh-auth-" + b64url(createHash("sha256").update(authority).digest());
+    const val = parseCookieHeader(req.headers.cookie).get(name);
+    if (!val) return false;
+    const parts = val.split(".");
+    if (parts.length !== 3 || parts[0] !== "v1") return false;
+    const expected = createHmac("sha256", dshSecret).update(parts[1]).digest();
+    const got = b64urlDecode(parts[2]);
+    if (got.length !== expected.length || !timingSafeEqual(got, expected)) return false;
+    try {
+      const payload = JSON.parse(b64urlDecode(parts[1]).toString("utf8"));
+      return payload.version === 1 && payload.authority === authority && Date.now() < payload.expiresAt;
+    } catch {
+      return false;
+    }
+  }
+
+  const defaultAdmit = (req) => {
+    const host = String(req.headers.host || "").toLowerCase();
+    if (!/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)) return { rejection: 403 };
+    if (req.headers["x-harness-admin"] === "owner") return { peer: { principal: "owner" } };
+    if (hasValidDshCookie(req)) return { peer: { principal: "owner" } };
+    return { rejection: 401 };
+  };
+  let admitImpl = defaultAdmit;
+  const realConnection = { admit: (req) => admitImpl(req) };
+  let connectionOverride; // undefined → real; null → service missing; object → custom
 
   const makeWebCtx = (port) => ({
     webServer: {
@@ -143,7 +186,11 @@ export async function startPlugin(opts = {}) {
       }
     },
     effect(fn) { const d = fn(); if (typeof d === "function") webDisposers.push(d); },
-    get(name) { return name === "connection" ? connection : undefined; }
+    get(name) {
+      if (name !== "connection") return undefined;
+      if (connectionOverride === null) return undefined;
+      return connectionOverride || realConnection;
+    }
   });
   const ctx = {
     inject(_deps, cb) { injectCb = cb; cb(makeWebCtx(upstream.port)); },
@@ -153,32 +200,44 @@ export async function startPlugin(opts = {}) {
   const mod = await import(pathToFileURL(join(REPO_ROOT, "index.js")).href);
   mod.apply(ctx);
 
-  const admin = await startAdminServer(routes);
-  const adminUrl = `http://127.0.0.1:${admin.port}`;
+  const adminHeaders = (extra = {}) => ({ Host: `127.0.0.1:${upstream.port}`, "x-harness-admin": "owner", ...extra });
 
   const h = {
     mod,
     dshHome,
-    localPort,
+    // The port the plugin is configured to listen on (a test may override it via opts.config.localPort).
+    localPort: initialConfig.localPort,
     token: TEST_TOKEN,
     get upstream() { return upstream; },
     routes,
-    adminUrl,
-    bridgeUrl: `http://127.0.0.1:${localPort}`,
+    get adminUrl() { return `http://127.0.0.1:${upstream.port}`; },
+    get bridgeUrl() { return `http://127.0.0.1:${h.localPort}`; },
+    /** Replace DSH's admit() implementation (receives the request). */
     setAdmit(fn) { admitImpl = fn; },
+    resetAdmit() { admitImpl = defaultAdmit; },
+    /** null → DSH has no connection service; object → custom service; undefined → default. */
+    setConnection(obj) { connectionOverride = obj; },
+    /** Simulate DSH rotating its browser-session secret; writeFile=false keeps the old value on disk. */
+    rotateDshSecret({ writeFile = true } = {}) {
+      dshSecret = randomBytes(32);
+      if (writeFile) writeSecretFile();
+    },
     configPath: join(dshHome, "cloud-tunnel-config.json"),
     readConfigFile() { return JSON.parse(readFileSync(join(dshHome, "cloud-tunnel-config.json"), "utf8")); },
-    async adminGet(path) {
-      const r = await fetch(adminUrl + path, { headers: { Host: `127.0.0.1:${admin.port}` } });
-      return { status: r.status, body: await safeJson(r) };
+    /** GET an admin route on the fake DSH webServer, authenticated as the owner unless headers override it. */
+    async adminGet(path, headers = {}) {
+      return rawHttp(upstream.port, { method: "GET", path, headers: adminHeaders(headers) });
     },
-    async adminPost(path, payload, headers = {}) {
-      const r = await fetch(adminUrl + path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...headers },
-        body: payload === undefined ? undefined : JSON.stringify(payload)
-      });
-      return { status: r.status, body: await safeJson(r) };
+    /**
+     * POST JSON to an admin route. `payload === undefined` sends no body.
+     * opts.contentType overrides the Content-Type (null → omit header); opts.rawBody sends a raw string.
+     */
+    async adminPost(path, payload, headers = {}, opts = {}) {
+      const hdrs = adminHeaders(headers);
+      const ct = opts.contentType === undefined ? "application/json" : opts.contentType;
+      if (ct !== null) hdrs["Content-Type"] = ct;
+      const body = opts.rawBody !== undefined ? opts.rawBody : (payload === undefined ? undefined : JSON.stringify(payload));
+      return rawHttp(upstream.port, { method: "POST", path, headers: hdrs, body });
     },
     async waitForBridge(timeoutMs = 5000) {
       const deadline = Date.now() + timeoutMs;
@@ -190,40 +249,44 @@ export async function startPlugin(opts = {}) {
     },
     /**
      * Simulate DSH restarting its internal webServer on a new random port without reloading the plugin:
-     * the old webServer scope is disposed (routes removed), the old upstream goes away, and the plugin's
+     * the old webServer scope is disposed (routes removed), the old server goes away, and the plugin's
      * inject callback runs again with the new port.
      */
     async reinject(newId = "u2") {
       for (const d of webDisposers.reverse()) { try { await d(); } catch {} }
       webDisposers = [];
       const old = upstream;
-      oldUpstreams.push(old);
       for (const u of old.upgrades) { try { u.socket.destroy(); } catch {} }
-      await new Promise((r) => { old.srv.close(() => r()); if (old.srv.closeAllConnections) old.srv.closeAllConnections(); });
-      upstream = await startFakeUpstream(newId);
+      await closeServer(old.srv);
+      upstream = await startFakeDshWebServer(newId, routes);
       injectCb(makeWebCtx(upstream.port));
     },
     async dispose() {
-      for (const d of webDisposers.reverse()) {
-        try { await d(); } catch {}
-      }
-      for (const d of disposers.reverse()) {
-        try { await d(); } catch {}
-      }
+      for (const d of webDisposers.reverse()) { try { await d(); } catch {} }
+      for (const d of disposers.reverse()) { try { await d(); } catch {} }
       for (const u of upstream.upgrades) { try { u.socket.destroy(); } catch {} }
-      await new Promise((r) => upstream.srv.close(() => r()));
-      if (typeof upstream.srv.closeAllConnections === "function") upstream.srv.closeAllConnections();
-      await new Promise((r) => admin.srv.close(() => r()));
-      if (typeof admin.srv.closeAllConnections === "function") admin.srv.closeAllConnections();
+      await closeServer(upstream.srv);
       try { rmSync(dshHome, { recursive: true, force: true }); } catch {}
     }
   };
   return h;
 }
 
-async function safeJson(r) {
-  const text = await r.text();
-  try { return JSON.parse(text); } catch { return text; }
+function rawHttp(port, { method, path, headers, body }) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port, method, path, headers }, (res) => {
+      let data = "";
+      res.on("data", (c) => { data += c; });
+      res.on("end", () => {
+        let parsed = data;
+        try { parsed = JSON.parse(data); } catch {}
+        resolve({ status: res.statusCode, headers: res.headers, body: parsed });
+      });
+    });
+    req.on("error", reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
 }
 
 export function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
