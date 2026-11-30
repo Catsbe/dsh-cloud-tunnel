@@ -230,14 +230,15 @@ export async function startPlugin(opts = {}) {
     },
     /**
      * POST JSON to an admin route. `payload === undefined` sends no body.
-     * opts.contentType overrides the Content-Type (null → omit header); opts.rawBody sends a raw string.
+     * opts.contentType overrides the Content-Type (null → omit header); opts.rawBody sends a raw string;
+     * opts.timeoutMs rejects (and drops the connection) if no response arrives in time.
      */
     async adminPost(path, payload, headers = {}, opts = {}) {
       const hdrs = adminHeaders(headers);
       const ct = opts.contentType === undefined ? "application/json" : opts.contentType;
       if (ct !== null) hdrs["Content-Type"] = ct;
       const body = opts.rawBody !== undefined ? opts.rawBody : (payload === undefined ? undefined : JSON.stringify(payload));
-      return rawHttp(upstream.port, { method: "POST", path, headers: hdrs, body });
+      return rawHttp(upstream.port, { method: "POST", path, headers: hdrs, body, timeoutMs: opts.timeoutMs });
     },
     async waitForBridge(timeoutMs = 5000) {
       const deadline = Date.now() + timeoutMs;
@@ -272,7 +273,7 @@ export async function startPlugin(opts = {}) {
   return h;
 }
 
-function rawHttp(port, { method, path, headers, body }) {
+function rawHttp(port, { method, path, headers, body, timeoutMs }) {
   return new Promise((resolve, reject) => {
     const req = httpRequest({ host: "127.0.0.1", port, method, path, headers }, (res) => {
       let data = "";
@@ -284,6 +285,8 @@ function rawHttp(port, { method, path, headers, body }) {
       });
     });
     req.on("error", reject);
+    // A hanging route must fail the test instead of keeping the whole test process alive.
+    if (timeoutMs) req.setTimeout(timeoutMs, () => req.destroy(new Error(`no response within ${timeoutMs} ms`)));
     if (body !== undefined) req.write(body);
     req.end();
   });
