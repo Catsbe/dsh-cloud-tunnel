@@ -54,7 +54,9 @@ test("source no longer contains LAN direct code paths", () => {
   const index = readRepoFile("index.js");
   const client = readRepoFile("client.js");
   const absent = (src, re, msg) => assert.ok(!re.test(src), msg);
-  for (const [name, src] of [["index.js", index], ["client.js", client]]) {
+  // index.js may name the legacy key exactly once, in the constant used to strip it from old configs.
+  const indexWithoutLegacyConst = index.replace(/const LEGACY_LAN_KEY = "lanDirectEnabled";/, "");
+  for (const [name, src] of [["index.js", indexWithoutLegacyConst], ["client.js", client]]) {
     absent(src, /lanDirectEnabled/, `${name} still references lanDirectEnabled`);
     absent(src, /lan-toggle/, `${name} still references lan-toggle`);
     absent(src, /lanIps/, `${name} still references lanIps`);

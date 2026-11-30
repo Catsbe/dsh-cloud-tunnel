@@ -40,9 +40,8 @@ function constantTimeEqualStr(a, b) {
 }
 
 // Legacy config key of the removed LAN-direct feature. Old config files and save
-// requests may still carry it; strip it wherever it appears. Assembled at runtime so
-// the obsolete field name is not hard-coded in the source.
-const LEGACY_LAN_KEY = "lanDirect" + "Enabled";
+// requests may still carry it; strip it wherever it appears.
+const LEGACY_LAN_KEY = "lanDirectEnabled";
 
 function getDefaultConfig() {
   return {
