@@ -1,7 +1,7 @@
 {
   "name": "dsh-cloud-tunnel",
   "version": "1.4.0",
-  "description": "通用云服务器 SSH 穿透 + mTLS 局域网/公网双轨访问插件",
+  "description": "通用云服务器 SSH 反向隧道 + mTLS 公网安全访问插件",
   "type": "module",
   "main": "index.js",
   "scripts": {
@@ -40,7 +40,7 @@
   },
   "dsh": {
     "displayName": "云服务器远程穿透",
-    "description": "通过云服务器（支持密钥或密码）与 mTLS 安全转发 DSH 到手机",
+    "description": "通过云服务器 SSH 密钥隧道与 mTLS 安全转发 DSH 到手机",
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
