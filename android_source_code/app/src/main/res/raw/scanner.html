@@ -1,0 +1,73 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<!-- 本页以虚拟 https 来源 https://localhost/ 加载，jsQR 由 App 通过 shouldInterceptRequest 从本地资源提供，不走网络 -->
+<script src="https://localhost/jsqr.js"></script>
+<style>
+body{margin:0;background:#0b0f19;color:#f8fafc;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;padding:18px;box-sizing:border-box;}
+#box{position:relative;width:78vw;max-width:300px;height:78vw;max-height:300px;border:2px solid #10b981;border-radius:18px;overflow:hidden;background:#111827;box-shadow:0 0 28px rgba(16,185,129,.22);}
+video{width:100%;height:100%;object-fit:cover;}
+.btn{margin-top:11px;padding:11px 16px;border-radius:10px;border:none;font-size:13px;font-weight:600;cursor:pointer;width:82vw;max-width:310px;}
+</style>
+</head>
+<body>
+<div style="font-size:18px;font-weight:700;margin-bottom:6px;">📷 扫描电脑配对二维码</div>
+<div id="tip" style="font-size:12px;color:#94a3b8;margin-bottom:14px;text-align:center;line-height:1.45;">对准电脑端「手机远程连接」面板的二维码<br>识别后会先让你确认，再保存配置</div>
+<div id="box"><video id="v" playsinline muted></video></div>
+<canvas id="c" style="display:none;"></canvas>
+<button class="btn" style="background:#0284c7;color:#fff;" onclick="AndroidScanner.onPickQrImage()">🖼️ 从相册选二维码图片</button>
+<button class="btn" style="background:#2563eb;color:#fff;" onclick="AndroidScanner.onPasteManual()">📋 粘贴配对码 (dsh-tunnel://)</button>
+<button class="btn" style="background:#1e293b;color:#cbd5e1;border:1px solid #334155;" onclick="AndroidScanner.onCloseScanner()">取消返回</button>
+<script>
+var v=document.getElementById('v'),c=document.getElementById('c'),ctx=c.getContext('2d',{willReadFrequently:true});
+var scanning=true,activeStream=null,lastTick=0,frameCount=0;
+var detector=null;
+if('BarcodeDetector' in window){try{detector=new BarcodeDetector({formats:['qr_code']});}catch(_){detector=null;}}
+function stopStream(){scanning=false;if(activeStream){activeStream.getTracks().forEach(function(t){try{t.stop();}catch(_){}});activeStream=null;}}
+function hit(val){if(!scanning||!val)return;scanning=false;stopStream();AndroidScanner.onQrDetected(String(val));}
+function decodeImageDataUrl(dataUrl){
+  var img=new Image();
+  img.onload=function(){
+    var maxDim=900,scale=Math.min(1,maxDim/Math.max(img.width,img.height));
+    c.width=Math.max(1,Math.round(img.width*scale));
+    c.height=Math.max(1,Math.round(img.height*scale));
+    ctx.drawImage(img,0,0,c.width,c.height);
+    var id=ctx.getImageData(0,0,c.width,c.height);
+    if(window.jsQR){
+      var r=jsQR(id.data,id.width,id.height,{inversionAttempts:'attemptBoth'});
+      if(r&&r.data){hit(r.data);return;}
+    }
+    document.getElementById('tip').innerText='未能从该图片中识别到有效二维码，请换一张清晰截图';
+  };
+  img.src=dataUrl;
+}
+if(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){
+  navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}})
+  .then(function(s){activeStream=s;v.srcObject=s;v.play();requestAnimationFrame(tick);})
+  .catch(function(){document.getElementById('tip').innerText='摄像头暂不可用，可点击下方「从相册选二维码图片」或「粘贴配对码」';});
+}else{document.getElementById('tip').innerText='当前环境不支持摄像头预览，可从相册选图或粘贴配对码';}
+function tick(ts){
+  if(!scanning)return;
+  if(ts-lastTick>=90 && v.readyState>=2 && v.videoWidth>0){
+    lastTick=ts;frameCount++;
+    if(detector && frameCount%2===1){
+      detector.detect(v).then(function(codes){if(codes&&codes.length>0&&codes[0].rawValue){hit(codes[0].rawValue);}}).catch(function(){});
+    }
+    if(scanning && window.jsQR){
+      var maxS=640,sc=Math.min(1,maxS/Math.max(v.videoWidth,v.videoHeight));
+      var w=Math.max(1,Math.round(v.videoWidth*sc)),h=Math.max(1,Math.round(v.videoHeight*sc));
+      if(c.width!==w||c.height!==h){c.width=w;c.height=h;}
+      ctx.drawImage(v,0,0,w,h);
+      var imgData=ctx.getImageData(0,0,w,h);
+      var inv=(frameCount%6===0)?'attemptBoth':'dontInvert';
+      var res=jsQR(imgData.data,w,h,{inversionAttempts:inv});
+      if(res&&res.data){hit(res.data);return;}
+    }
+  }
+  if(scanning)requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>

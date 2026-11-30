@@ -2,6 +2,10 @@ plugins {
     id 'com.android.application'
 }
 
+// 版本号唯一来源：android_source_code/version.properties（与 build_apk.ps1 共用）
+def versionProps = new Properties()
+rootProject.file('version.properties').withInputStream { versionProps.load(it) }
+
 android {
     namespace "com.deepseek.dshcloud"
     compileSdk 34
@@ -10,8 +14,8 @@ android {
         applicationId "com.deepseek.dshcloud"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "4.0.0"
+        versionCode versionProps['versionCode'].toString().trim().toInteger()
+        versionName versionProps['versionName'].toString().trim()
     }
 
     buildTypes {
