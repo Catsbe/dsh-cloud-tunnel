@@ -6,6 +6,7 @@ import { connect as netConnect } from "node:net";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { classifySshFailure } from "./lib/ssh-failure.js";
+import { buildServerScript } from "./lib/server-script.js";
 
 export const name = "dsh-cloud-tunnel";
 export const inject = ["webServer"];
@@ -1712,119 +1713,27 @@ export function apply(ctx) {
         const rawRemotePort = Number(config.remotePort);
         const remotePort = Number.isInteger(rawRemotePort) && rawRemotePort >= 1 && rawRemotePort <= 65535 ? rawRemotePort : 58001;
 
-        const script = `#!/bin/bash
-# ==============================================================
-# DSH 云服务器一键配置脚本 (Nginx + mTLS 双向认证)
-# 适用于: Ubuntu / Debian / Alibaba Cloud Linux
-# 可选环境变量:
-#   SSL_CERT=/path/to/fullchain.pem SSL_KEY=/path/to/privkey.pem
-#   P12_PASS=自定义客户端证书导入密码
-# ==============================================================
-set -e
-
-echo "=== 1. 安装 Nginx 与 OpenSSL (如果尚未安装) ==="
-if ! command -v nginx >/dev/null 2>&1; then
-    apt update && apt install -y nginx
-fi
-if ! command -v openssl >/dev/null 2>&1; then
-    apt update && apt install -y openssl
-fi
-
-echo "=== 2. 创建 mTLS 专用证书目录 ==="
-mkdir -p /etc/nginx/dsh_mtls
-cd /etc/nginx/dsh_mtls
-
-echo "=== 3. 生成内部私有 CA 根证书 ==="
-if [ ! -f "ca.key" ]; then
-    openssl genrsa -out ca.key 2048
-    openssl req -new -x509 -days 3650 -key ca.key -out ca.crt -subj "/CN=DSH-Internal-CA/O=DSH/C=CN"
-fi
-
-echo "=== 4. 签发客户端专属证书 ==="
-P12_PASS="\${P12_PASS:-\$(openssl rand -base64 12 | tr -dc 'A-Za-z0-9' | head -c 12)}"
-openssl genrsa -out client.key 2048
-openssl req -new -key client.key -out client.csr -subj "/CN=Mobile-Client/O=DSH/C=CN"
-openssl x509 -req -days 3650 -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out client.crt
-
-# 打包为手机可直接导入的 .p12 格式
-openssl pkcs12 -export -clcerts -in client.crt -inkey client.key -out dsh-client.p12 -passout "pass:\${P12_PASS}"
-
-if [ -n "\${SSL_CERT:-}" ] && [ -n "\${SSL_KEY:-}" ]; then
-    SERVER_CERT="\$SSL_CERT"
-    SERVER_KEY="\$SSL_KEY"
-else
-    if [ ! -f "/etc/nginx/dsh_mtls/server.crt" ] || [ ! -f "/etc/nginx/dsh_mtls/server.key" ]; then
-        echo "=== 未指定域名 SSL 证书，生成临时自签名服务端证书 (手机 App 支持一键信任指纹) ==="
-        openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \\
-            -keyout /etc/nginx/dsh_mtls/server.key \\
-            -out /etc/nginx/dsh_mtls/server.crt \\
-            -subj "/CN=${domain}/O=DSH/C=CN"
-    fi
-    SERVER_CERT="/etc/nginx/dsh_mtls/server.crt"
-    SERVER_KEY="/etc/nginx/dsh_mtls/server.key"
-fi
-
-echo "=== 5. 配置 Nginx ${publicPort} 端口 ==="
-mkdir -p /etc/nginx/conf.d
-cat << NGINX_EOF > /etc/nginx/conf.d/dsh_${publicPort}.conf
-server {
-    listen ${publicPort} ssl;
-    http2 on;
-    server_name ${domain};
-
-    # 如需更换为域名正式 SSL 证书，请修改以下两行路径
-    ssl_certificate     \${SERVER_CERT};
-    ssl_certificate_key \${SERVER_KEY};
-
-    ssl_client_certificate /etc/nginx/dsh_mtls/ca.crt;
-    ssl_verify_client on;
-
-    gzip on;
-    gzip_vary on;
-    gzip_min_length 1024;
-    gzip_proxied any;
-    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
-
-    location / {
-        proxy_pass http://127.0.0.1:${remotePort};
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \\$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \\$http_host;
-        proxy_set_header X-Real-IP \\$remote_addr;
-        proxy_set_header X-Forwarded-For \\$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \\$scheme;
-        proxy_read_timeout 86400s;
-        proxy_send_timeout 86400s;
-    }
-}
-NGINX_EOF
-
-if ! grep -q "include /etc/nginx/conf.d/\\*.conf;" /etc/nginx/nginx.conf; then
-    awk 'BEGIN{done=0} {print} !done && /^[[:space:]]*http[[:space:]]*\\{/{print "    include /etc/nginx/conf.d/*.conf;"; done=1}' /etc/nginx/nginx.conf > /tmp/nginx.conf.dsh && mv /tmp/nginx.conf.dsh /etc/nginx/nginx.conf
-fi
-
-if command -v ufw >/dev/null 2>&1; then
-    ufw allow ${publicPort}/tcp comment "DSH mTLS" 2>/dev/null || true
-fi
-
-# 让 SSH 服务端更快回收断网残留隧道，避免重连时端口占用
-mkdir -p /etc/ssh/sshd_config.d
-cat << 'SSH_EOF' > /etc/ssh/sshd_config.d/dsh_tunnel.conf
-ClientAliveInterval 15
-ClientAliveCountMax 3
-SSH_EOF
-systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
-
-nginx -t && systemctl reload nginx
-
-echo "=========================================================="
-echo "   Nginx 与 mTLS 配置完成！"
-echo "   监听端口: ${publicPort} (请确保云安全组和本机防火墙 nftables/ufw 已放行)"
-echo "   客户端证书位置: /etc/nginx/dsh_mtls/dsh-client.p12"
-echo "   本次随机生成证书密码: \${P12_PASS}"
-echo "=========================================================="
-`;
+        // 读取面板私钥对应的 .pub 公钥（~ 按现有方式展开）；文件不存在或读取失败
+        // 一律当作空字符串，不报错，脚本会改为要求 TUNNEL_PUBKEY 环境变量。
+        let tunnelPubKey = "";
+        try {
+          let pubKeyPath = (config.keyPath || "").trim();
+          if (pubKeyPath.startsWith("~")) {
+            pubKeyPath = join(homedir(), pubKeyPath.slice(1));
+          }
+          if (pubKeyPath) {
+            tunnelPubKey = readFileSync(pubKeyPath + ".pub", "utf8").trim();
+          }
+        } catch (_) {
+          tunnelPubKey = "";
+        }
+        let script;
+        try {
+          script = buildServerScript({ domain, publicPort, remotePort, tunnelPubKey });
+        } catch (_) {
+          // 公钥格式不合法：绝不拼进脚本，改用空公钥重新生成（脚本要求 TUNNEL_PUBKEY）
+          script = buildServerScript({ domain, publicPort, remotePort, tunnelPubKey: "" });
+        }
         res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
         res.end(script);
       }
