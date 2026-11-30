@@ -51,9 +51,8 @@ function getDefaultConfig() {
     serverHost: "",
     serverPort: 22,
     serverUser: "root",
-    authType: "key", // "key" | "password"
+    authType: "key",
     keyPath: "",
-    password: "",
     remotePort: 58001,
     localPort: 58000,
     publicUrl: "",
@@ -72,6 +71,15 @@ function loadConfig() {
       cfg = { ...cfg, ...data };
       if (Object.prototype.hasOwnProperty.call(data, LEGACY_LAN_KEY)) {
         delete cfg[LEGACY_LAN_KEY];
+        needsSave = true;
+      }
+      // Password login was removed: drop any stored password and force key auth.
+      if (Object.prototype.hasOwnProperty.call(data, "password")) {
+        delete cfg.password;
+        needsSave = true;
+      }
+      if (cfg.authType !== "key") {
+        cfg.authType = "key";
         needsSave = true;
       }
     } else {
@@ -245,6 +253,23 @@ function parseHostHeader(rawHost) {
   } catch {
     return null;
   }
+}
+
+// SSH destination validation: values starting with "-" (or containing shell/ssh
+// option syntax) must never reach the ssh command line.
+const SSH_USER_PATTERN = /^[A-Za-z_][A-Za-z0-9._-]{0,31}$/;
+const SSH_HOST_ERROR = "serverHost 不合法：请填写合法的主机名、IPv4 或 IPv6 地址（不能以 - 开头或包含空格等特殊字符）";
+const SSH_USER_ERROR = "serverUser 不合法：必须以字母或下划线开头，只能包含字母、数字、.、_、-，且不超过 32 个字符";
+
+function isValidSshServerHost(rawHost) {
+  const host = typeof rawHost === "string" ? rawHost.trim() : "";
+  if (!host) return true; // empty host is handled by the "please fill in" checks
+  if (host.length > 253) return false;
+  // IPv6: only hex digits and ":", with at least one ":".
+  if (host.includes(":")) return /^[0-9A-Fa-f:]+$/.test(host);
+  // Hostname / IPv4: alphanumeric labels with "-" and ".", no leading/trailing "-" per label.
+  if (!/^[A-Za-z0-9.-]+$/.test(host)) return false;
+  return host.split(".").every((label) => label.length > 0 && !label.startsWith("-") && !label.endsWith("-"));
 }
 
 function cleanupStaleAskpassFiles() {
@@ -523,6 +548,19 @@ export function apply(ctx) {
       const port = String(Number(config.serverPort) || 22);
       const user = (config.serverUser || "root").trim();
 
+      if (!isValidSshServerHost(host)) {
+        sshStatus = "error";
+        lastError = SSH_HOST_ERROR;
+        console.error(`[dsh-cloud-tunnel] ${lastError}`);
+        return;
+      }
+      if (!SSH_USER_PATTERN.test(user)) {
+        sshStatus = "error";
+        lastError = SSH_USER_ERROR;
+        console.error(`[dsh-cloud-tunnel] ${lastError}`);
+        return;
+      }
+
       const sshArgs = [
         "-N",
         "-T",
@@ -530,73 +568,29 @@ export function apply(ctx) {
         "-p", port,
         "-o", "LogLevel=DEBUG1",
         "-o", "StrictHostKeyChecking=accept-new",
+        "-o", `UserKnownHostsFile="${join(DSH_HOME, "cloud-tunnel-known_hosts")}"`,
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
         "-o", "ExitOnForwardFailure=yes",
         "-o", "ConnectTimeout=10"
       ];
 
-      const tempFiles = [];
       const env = { ...process.env };
 
-      if (config.authType === "key") {
-        let keyPath = (config.keyPath || "").trim();
-        if (keyPath.startsWith("~")) {
-          keyPath = join(homedir(), keyPath.slice(1));
-        }
-        if (keyPath && existsSync(keyPath)) {
-          sshArgs.push("-o", "BatchMode=yes", "-i", keyPath);
-        } else {
-          lastError = `私钥文件未找到: ${keyPath || "(未填写)"}`;
-          sshStatus = "error";
-          console.error(`[dsh-cloud-tunnel] ${lastError}`);
-          return;
-        }
-      } else if (config.authType === "password") {
-        if (!config.password) {
-          lastError = "未填写 SSH 登录密码";
-          sshStatus = "error";
-          return;
-        }
-        const id = `${Date.now()}_${randomBytes(4).toString("hex")}`;
-        const askpassJs = join(DSH_HOME, `askpass_${id}.js`);
-        // Pass secret via child-only environment variable so no plaintext password is written to disk
-        env.DSH_SSH_ASKPASS_SECRET = config.password;
-        mkdirSync(DSH_HOME, { recursive: true });
-        writeFileSync(askpassJs, `process.stdout.write(process.env.DSH_SSH_ASKPASS_SECRET || "");`, "utf8");
-        if (process.platform !== "win32") {
-          try { chmodSync(askpassJs, 0o600); } catch (_) {}
-        }
-        tempFiles.push(askpassJs);
-
-        if (process.platform === "win32") {
-          const askpassCmd = join(DSH_HOME, `askpass_${id}.cmd`);
-          const cmdContent = `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "${askpassJs}"\r\n`;
-          writeFileSync(askpassCmd, cmdContent, "utf8");
-          tempFiles.push(askpassCmd);
-          env.SSH_ASKPASS = askpassCmd;
-        } else {
-          const askpassSh = join(DSH_HOME, `askpass_${id}.sh`);
-          const shContent = `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "${askpassJs}"\n`;
-          writeFileSync(askpassSh, shContent, "utf8");
-          chmodSync(askpassSh, 0o700);
-          tempFiles.push(askpassSh);
-          env.SSH_ASKPASS = askpassSh;
-        }
-        env.SSH_ASKPASS_REQUIRE = "force";
-        env.DISPLAY = ":0";
-        sshArgs.push("-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive");
+      let keyPath = (config.keyPath || "").trim();
+      if (keyPath.startsWith("~")) {
+        keyPath = join(homedir(), keyPath.slice(1));
+      }
+      if (keyPath && existsSync(keyPath)) {
+        sshArgs.push("-o", "BatchMode=yes", "-i", keyPath);
+      } else {
+        lastError = `私钥文件未找到: ${keyPath || "(未填写)"}`;
+        sshStatus = "error";
+        console.error(`[dsh-cloud-tunnel] ${lastError}`);
+        return;
       }
 
       sshArgs.push(`${user}@${host}`);
-
-      const cleanupTempFiles = () => {
-        for (const f of tempFiles) {
-          try {
-            if (existsSync(f)) unlinkSync(f);
-          } catch (_) {}
-        }
-      };
 
       const markConnected = () => {
         if (myGen !== sshGeneration || isDisposing) return;
@@ -608,7 +602,6 @@ export function apply(ctx) {
           sshStatus = "connected";
           lastError = null;
           reconnectAttempts = 0;
-          cleanupTempFiles();
           console.log(`[dsh-cloud-tunnel] SSH tunnel established -> ${user}@${host}:${remotePort}`);
         }
       };
@@ -659,7 +652,6 @@ export function apply(ctx) {
         });
 
         proc.on("close", (code) => {
-          cleanupTempFiles();
           if (proc !== activeSshProc || myGen !== sshGeneration) {
             return;
           }
@@ -694,7 +686,6 @@ export function apply(ctx) {
         });
 
         proc.on("error", (err) => {
-          cleanupTempFiles();
           if (proc !== activeSshProc || myGen !== sshGeneration) return;
           clearTimers();
           activeSshProc = null;
@@ -706,7 +697,6 @@ export function apply(ctx) {
           console.error(`[dsh-cloud-tunnel] ${lastError}`);
         });
       } catch (e) {
-        cleanupTempFiles();
         lastError = e.message;
         sshStatus = "error";
         console.error(`[dsh-cloud-tunnel] Failed to spawn SSH:`, e.message);
@@ -1301,24 +1291,21 @@ export function apply(ctx) {
     console.log(`[dsh-cloud-tunnel] DSH internal webServer detected: ${dshIsHttps ? "https" : "http"}://${dshHost}:${dshPort}`);
 
     const routeDisposers = [];
+    let selfCheckTimer = null;
     webCtx.effect(() => () => {
+      if (selfCheckTimer) {
+        clearTimeout(selfCheckTimer);
+        selfCheckTimer = null;
+      }
       while (routeDisposers.length) {
         const dispose = routeDisposers.pop();
         try { dispose(); } catch {}
       }
     }, "dsh-cloud-tunnel: routes");
 
-    function guardApiRequest(req, res) {
-      const connection = webCtx.get("connection");
-      if (connection && typeof connection.admit === "function") {
-        const admission = connection.admit(req);
-        if (admission && "rejection" in admission) {
-          res.writeHead(admission.rejection, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-          res.end(JSON.stringify({ error: admission.rejection === 401 ? "Unauthorized" : "Forbidden" }));
-          return false;
-        }
-        return true;
-      }
+    // Fail closed: the Host / Origin / Sec-Fetch-Site checks always run, and the
+    // request is only admitted when DSH's connection.admit() explicitly accepts it.
+    async function guardApiRequest(req, res) {
       const sfs = String(req.headers["sec-fetch-site"] || "").trim().toLowerCase();
       if (sfs === "cross-site") {
         res.writeHead(403, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -1346,7 +1333,34 @@ export function apply(ctx) {
           return false;
         }
       }
-      return true;
+
+      const unavailable = () => {
+        sendJson(res, 503, { error: "DSH 鉴权服务不可用，已拒绝请求" });
+        return false;
+      };
+      const connection = webCtx.get("connection");
+      if (!connection || typeof connection.admit !== "function") {
+        return unavailable();
+      }
+      let admission;
+      try {
+        admission = connection.admit(req);
+        if (admission && typeof admission.then === "function") {
+          admission = await admission;
+        }
+      } catch {
+        return unavailable();
+      }
+      if (admission && typeof admission === "object") {
+        if (admission.peer) return true;
+        if (typeof admission.rejection === "number") {
+          res.writeHead(admission.rejection, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+          res.end(JSON.stringify({ error: admission.rejection === 401 ? "Unauthorized" : "Forbidden" }));
+          return false;
+        }
+      }
+      // undefined, empty object, or any structure we do not understand: refuse.
+      return unavailable();
     }
 
     function sendJson(res, statusCode, payload) {
@@ -1382,11 +1396,100 @@ export function apply(ctx) {
       });
     }
 
+    // ---- DSH login-format self-check -------------------------------------
+    // Probe our own status route on the DSH internal webServer twice: once
+    // without a cookie (must be refused) and once with a minted DSH cookie
+    // (must be accepted). This detects DSH upgrades that change the cookie
+    // format or rotate the signing secret.
+    let dshAuthCheck = null;
+    let selfCheckTail = Promise.resolve();
+
+    function probeDshAuthStatus(cookieHeader) {
+      const connectHost = resolveDshConnectHost(dshHost);
+      const authorityHost = resolveDshAuthorityHost(dshHost);
+      return new Promise((resolve, reject) => {
+        const headers = { Host: `${authorityHost}:${dshPort}` };
+        if (cookieHeader) headers.Cookie = cookieHeader;
+        const probeReq = httpRequest({
+          hostname: connectHost,
+          port: dshPort,
+          path: "/api/cloud-tunnel/status",
+          method: "GET",
+          headers
+        }, (probeRes) => {
+          probeRes.resume();
+          resolve(probeRes.statusCode);
+        });
+        probeReq.setTimeout(5000, () => {
+          probeReq.destroy(new Error("请求超时（5 秒）"));
+        });
+        probeReq.on("error", reject);
+        probeReq.end();
+      });
+    }
+
+    async function doDshAuthSelfCheck() {
+      const finish = (state, message) => {
+        dshAuthCheck = { state, message, checkedAt: Date.now() };
+        if (state === "incompatible") {
+          console.warn(`[dsh-cloud-tunnel] DSH 登录自检: ${message}`);
+        }
+        return dshAuthCheck;
+      };
+      const authorityHost = resolveDshAuthorityHost(dshHost);
+      try {
+        const cookie = mintDshCookie(dshPort, authorityHost, dshIsHttps);
+        if (!cookie) {
+          return finish("incompatible", "未找到 DSH 浏览器会话签名密钥");
+        }
+        const statusA = await probeDshAuthStatus(null);
+        let statusB = await probeDshAuthStatus(cookie.header);
+        if ((statusA === 401 || statusA === 403) && statusB === 200) {
+          return finish("ok", "DSH 登录凭证格式正常");
+        }
+        if (statusB === 401 || statusB === 403) {
+          // The secret may have been rotated on disk: reload it and retry once.
+          cachedSecret = loadDshSecret();
+          const retryCookie = mintDshCookie(dshPort, authorityHost, dshIsHttps);
+          if (!retryCookie) {
+            return finish("incompatible", "未找到 DSH 浏览器会话签名密钥");
+          }
+          statusB = await probeDshAuthStatus(retryCookie.header);
+          if (statusB === 401 || statusB === 403) {
+            return finish("incompatible", "DSH 登录凭证格式不兼容（可能是 DSH 升级导致），手机端将无法登录 DSH");
+          }
+          if ((statusA === 401 || statusA === 403) && statusB === 200) {
+            return finish("ok", "DSH 登录凭证格式正常");
+          }
+        }
+        if (statusA === 200) {
+          return finish("unknown", "DSH 未对该接口强制鉴权，无法确认凭证格式");
+        }
+        return finish("unknown", `自检请求返回非预期状态码（无凭证: ${statusA}，带凭证: ${statusB}）`);
+      } catch (err) {
+        return finish("unknown", `自检请求失败: ${(err && err.message) || String(err)}`);
+      }
+    }
+
+    // Only one self-check runs at a time; callers queue behind the current one.
+    function runDshAuthSelfCheck() {
+      const task = selfCheckTail.then(doDshAuthSelfCheck, doDshAuthSelfCheck);
+      selfCheckTail = task.catch(() => {});
+      return task;
+    }
+
     const registerRoute = (route) => {
       routeDisposers.push(webCtx.webServer.register({
         ...route,
-        handler: (req, res) => {
-          if (!guardApiRequest(req, res)) return;
+        handler: async (req, res) => {
+          if (!(await guardApiRequest(req, res))) return;
+          if (req.method === "POST") {
+            const contentType = String(req.headers["content-type"] || "").trim().toLowerCase();
+            if (!contentType.startsWith("application/json")) {
+              sendJson(res, 415, { error: "Content-Type 必须为 application/json" });
+              return;
+            }
+          }
           return route.handler(req, res);
         }
       }));
@@ -1402,6 +1505,7 @@ export function apply(ctx) {
           lastError,
           bridgeActive: isBridgeActive(),
           bridgeError,
+          dshAuth: dshAuthCheck,
           hostName: hostname(),
           dshPort,
           listenHost: "127.0.0.1",
@@ -1413,7 +1517,6 @@ export function apply(ctx) {
             serverUser: config.serverUser,
             authType: config.authType,
             keyPath: config.keyPath,
-            hasPassword: Boolean(config.password),
             remotePort: config.remotePort,
             localPort: config.localPort,
             publicUrl: config.publicUrl,
@@ -1451,15 +1554,22 @@ export function apply(ctx) {
           localPort: parsePort(updated.localPort, config.localPort || 58000),
           bridgeToken: config.bridgeToken
         };
-        if (nextConfig.authType === "password" && !updated.password && config.password) {
-          nextConfig.password = config.password;
-        }
-        if (nextConfig.authType === "key" && updated.clearPassword) {
-          nextConfig.password = "";
-        }
+        // Password login was removed: ignore authType / password / clearPassword
+        // from the request; the saved config always uses key auth.
+        nextConfig.authType = "key";
+        delete nextConfig.password;
         delete nextConfig.hasPassword;
         delete nextConfig.clearPassword;
         delete nextConfig[LEGACY_LAN_KEY];
+
+        if (!isValidSshServerHost(nextConfig.serverHost)) {
+          sendJson(res, 400, { error: SSH_HOST_ERROR });
+          return;
+        }
+        if (!SSH_USER_PATTERN.test(String(nextConfig.serverUser || ""))) {
+          sendJson(res, 400, { error: SSH_USER_ERROR });
+          return;
+        }
 
         if (nextConfig.enabled && !nextConfig.serverHost) {
           sendJson(res, 400, { error: "请填写云服务器 IP / 域名后再开启云端中转" });
@@ -1560,6 +1670,20 @@ export function apply(ctx) {
           await stopSsh(true);
         }
         sendJson(res, 200, { enabled: config.enabled, status: sshStatus });
+      }
+    });
+
+    // API: POST DSH Auth Self-Check
+    registerRoute({
+      kind: "exact",
+      path: "/api/cloud-tunnel/self-check",
+      handler: async (req, res) => {
+        if (req.method !== "POST") {
+          res.writeHead(405).end();
+          return;
+        }
+        const result = await runDshAuthSelfCheck();
+        sendJson(res, 200, result);
       }
     });
 
@@ -1707,6 +1831,15 @@ echo "=========================================================="
     });
 
     ensureBridge(dshPort, dshHost, dshIsHttps).then((bridgeOk) => {
+      if (!isDisposing && bridgeOk) {
+        // Bridge is up: verify the DSH login cookie format once, without blocking
+        // startup. Defer briefly so DSH finishes its own initialization (and any
+        // transient startup auth state) before we probe it.
+        selfCheckTimer = setTimeout(() => {
+          selfCheckTimer = null;
+          if (!isDisposing) runDshAuthSelfCheck();
+        }, 1000);
+      }
       if (!isDisposing && config.enabled && (!config.serverHost || !config.serverHost.trim())) {
         config.enabled = false;
         saveConfig(config);

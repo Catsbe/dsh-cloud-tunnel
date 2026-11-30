@@ -388,7 +388,7 @@ window.__ModuleLoader__.load({
             setData(d);
             setRequestError("");
             if (!initializedRef.current || forceSyncForm) {
-              setForm(Object.assign({}, d.config || {}, { password: "" }));
+              setForm(Object.assign({}, d.config || {}));
               initializedRef.current = true;
             }
             setLoading(false);
@@ -469,7 +469,7 @@ window.__ModuleLoader__.load({
         }
         setRotating(true);
         setRequestError("");
-        fetch("/api/cloud-tunnel/rotate-token", { method: "POST" })
+        fetch("/api/cloud-tunnel/rotate-token", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
           .then(readJsonOrError)
           .then(d => {
             if (d && d.bridgeToken) {
@@ -485,7 +485,7 @@ window.__ModuleLoader__.load({
         if (saving) return;
         setSaving(true);
         setRequestError("");
-        fetch("/api/cloud-tunnel/reconnect", { method: "POST" })
+        fetch("/api/cloud-tunnel/reconnect", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
           .then(readJsonOrError)
           .then(() => fetchStatus(false))
           .then(() => {
@@ -707,6 +707,21 @@ window.__ModuleLoader__.load({
               }
             }, "⚠ " + lastError) : null,
 
+            // DSH login-format self-check failure (always shown, even when connected)
+            (data && data.dshAuth && data.dshAuth.state === "incompatible") ? React.createElement("div", {
+              key: "dsh-auth-err",
+              style: {
+                background: "rgba(239, 68, 68, 0.14)",
+                border: "1px solid rgba(239, 68, 68, 0.35)",
+                borderRadius: "8px",
+                padding: "10px 12px",
+                fontSize: "12px",
+                color: "#ef4444",
+                lineHeight: "1.45",
+                wordBreak: "break-word"
+              }
+            }, "⚠ " + (data.dshAuth.message || "DSH 登录凭证格式不兼容")) : null,
+
             // Hero QR Pairing Card
             React.createElement("div", {
               key: "qr-card",
@@ -869,8 +884,8 @@ window.__ModuleLoader__.load({
                 ])
               ]),
 
-              // User & Auth Type
-              React.createElement("div", { key: "row2", style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" } }, [
+              // User
+              React.createElement("div", { key: "row2", style: { display: "grid", gridTemplateColumns: "1fr", gap: "8px" } }, [
                 React.createElement("div", { key: "u" }, [
                   React.createElement("label", { style: { fontSize: "11px", color: "#94a3b8" } }, "SSH 用户名"),
                   React.createElement("input", {
@@ -878,22 +893,11 @@ window.__ModuleLoader__.load({
                     onChange: e => setForm({ ...form, serverUser: e.target.value }),
                     style: { width: "100%", background: "#1e293b", border: "1px solid #334155", color: "#fff", borderRadius: "6px", padding: "6px 8px", fontSize: "12px", marginTop: "4px" }
                   })
-                ]),
-                React.createElement("div", { key: "at" }, [
-                  React.createElement("label", { style: { fontSize: "11px", color: "#94a3b8" } }, "认证方式"),
-                  React.createElement("select", {
-                    value: form.authType || "key",
-                    onChange: e => setForm({ ...form, authType: e.target.value }),
-                    style: { width: "100%", background: "#1e293b", border: "1px solid #334155", color: "#fff", borderRadius: "6px", padding: "6px 8px", fontSize: "12px", marginTop: "4px" }
-                  }, [
-                    React.createElement("option", { key: "k", value: "key" }, "私钥文件 (Key)"),
-                    React.createElement("option", { key: "p", value: "password" }, "账号密码 (Password)")
-                  ])
                 ])
               ]),
 
-              // Key Path or Password
-              form.authType === "key" ? React.createElement("div", { key: "kp" }, [
+              // Key Path (private-key login only)
+              React.createElement("div", { key: "kp" }, [
                 React.createElement("label", { style: { fontSize: "11px", color: "#94a3b8" } }, "本地私钥文件完整路径 (如 ~/.ssh/id_rsa)"),
                 React.createElement("input", {
                   placeholder: "例如 ~/.ssh/id_rsa",
@@ -901,17 +905,6 @@ window.__ModuleLoader__.load({
                   onChange: e => setForm({ ...form, keyPath: e.target.value }),
                   style: { width: "100%", background: "#1e293b", border: "1px solid #334155", color: "#fff", borderRadius: "6px", padding: "6px 8px", fontSize: "12px", marginTop: "4px" }
                 })
-              ]) : React.createElement("div", { key: "pw" }, [
-                React.createElement("label", { style: { fontSize: "11px", color: "#94a3b8" } }, "SSH 登录密码"),
-                React.createElement("input", {
-                  type: "password",
-                  placeholder: form.hasPassword ? "已保存密码（留空则保持不变）" : "请输入 SSH 登录密码",
-                  value: form.password || "",
-                  onChange: e => setForm({ ...form, password: e.target.value }),
-                  style: { width: "100%", background: "#1e293b", border: "1px solid #334155", color: "#fff", borderRadius: "6px", padding: "6px 8px", fontSize: "12px", marginTop: "4px" }
-                }),
-                React.createElement("div", { key: "pw-warn", style: { fontSize: "11px", color: "#fbbf24", marginTop: "4px", lineHeight: "1.4" } },
-                  "⚠️ 建议日常一律改用 SSH 私钥登录（虽然密码已不再写入临时 askpass 脚本，但仍会保存在本机配置文件中）。")
               ]),
 
               // Local & Remote Ports

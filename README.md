@@ -14,13 +14,13 @@
 ## 🌟 核心特性
 
 1. **通用云端支持**：任意 Linux 服务器（Ubuntu / Debian / Alibaba Cloud Linux 等）均可部署。
-2. **双重 SSH 认证**：支持 **私钥文件**（如 `~/.ssh/id_rsa`）或 **账号密码** 登录。
+2. **SSH 私钥登录**：仅支持 **私钥文件**（如 `~/.ssh/id_rsa`）登录，不再支持账号密码；建议在服务器上对 SSH `22` 端口配置固定源 IP 白名单。
 3. **零信任双层鉴权**：
    - **公网侧**：Nginx mTLS 双向证书校验，仅允许持有对应 `.p12` 客户端证书的设备完成 TLS 握手；
    - **网桥侧**：固定仅监听 `127.0.0.1`（外部不可见）；所有 HTTP / WebSocket 请求都必须通过强随机 `Bridge Token`（及 `HttpOnly; SameSite=Lax` 会话 Cookie）鉴权，并严格校验 `Host`、`Origin`、`Sec-Fetch-Site`，禁用通配 CORS 与 Private Network Access。
 4. **动态端口透明桥接**：自动追踪 DSH 每次启动绑定的随机本地端口，桥接到本地网桥端口（默认 `58000`），仅在网桥鉴权与同源校验全部通过后才注入 DSH 会话签名 Cookie。
 5. **统一云端隧道**：手机统一经 `https://<域名>:<公网端口>` 走云服务器 mTLS 隧道访问（Wi-Fi 与 4G/5G 均如此），断线重连后保留当前 WebUI 路径；本地网桥只监听 `127.0.0.1`，不对局域网开放。
-6. **无感生命周期守护**：随 DSH 启动/关闭自动拉起或清理 SSH 隧道进程，断网唤醒后自动重连；密码认证不再向临时 `askpass` 脚本写入明文密码（仍建议优先使用 SSH 私钥登录）。
+6. **无感生命周期守护**：随 DSH 启动/关闭自动拉起或清理 SSH 隧道进程，断网唤醒后自动重连。
 
 ---
 
@@ -51,7 +51,6 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
   "serverUser": "root",
   "authType": "key",
   "keyPath": "~/.ssh/id_rsa",
-  "password": "",
   "remotePort": 58001,
   "localPort": 58000,
   "publicUrl": "https://dsh.example.com:8443",
