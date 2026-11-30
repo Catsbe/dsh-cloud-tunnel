@@ -404,10 +404,18 @@ export function apply(ctx) {
   let connectTimer = null;
   let reconnectAttempts = 0;
   let isDisposing = false;
+  let onBridgeRecovered = null;
 
   function enqueueSshOp(fn) {
     const next = sshQueue.then(fn, fn);
     sshQueue = next.catch(() => {});
+    return next;
+  }
+
+  let bridgeQueue = Promise.resolve();
+  function enqueueBridgeOp(fn) {
+    const next = bridgeQueue.then(fn, fn);
+    bridgeQueue = next.catch(() => {});
     return next;
   }
 
@@ -710,7 +718,7 @@ export function apply(ctx) {
           retryTimer = setTimeout(() => {
             if (isDisposing || !config.enabled || myGen !== sshGeneration) return;
             logger.info(`[dsh-cloud-tunnel] Reconnecting SSH tunnel (attempt #${reconnectAttempts})...`);
-            startSsh();
+            startSshIfBridgeUp();
           }, delayMs);
         });
 
@@ -731,6 +739,20 @@ export function apply(ctx) {
         logger.error(`[dsh-cloud-tunnel] Failed to spawn SSH: ${e.message}`);
       }
     });
+  }
+
+  const BRIDGE_DOWN_ERROR = "本地网桥未启动（端口可能被其他程序占用），已暂停启动 SSH 隧道，避免云端流量转给其他程序";
+
+  async function startSshIfBridgeUp() {
+    if (isBridgeActive()) {
+      startSsh();
+      return true;
+    }
+    sshStatus = "error";
+    lastError = BRIDGE_DOWN_ERROR;
+    logger.warn(`[dsh-cloud-tunnel] ${BRIDGE_DOWN_ERROR}`);
+    await stopSsh(false);
+    return false;
   }
 
   function getAllowedHosts(localPort) {
@@ -923,8 +945,9 @@ export function apply(ctx) {
     bridgeRetryTimer = setTimeout(() => {
       bridgeRetryTimer = null;
       if (isDisposing) return;
-      attemptBridge(targetDshPort, targetDshHost, targetIsHttps).then((ok) => {
+      enqueueBridgeOp(() => attemptBridge(targetDshPort, targetDshHost, targetIsHttps)).then((ok) => {
         if (!ok || isDisposing) return;
+        if (onBridgeRecovered) onBridgeRecovered();
         if (config.enabled && config.autoStart && config.serverHost && config.serverHost.trim() && !activeSshProc) {
           startSsh();
         }
@@ -942,7 +965,10 @@ export function apply(ctx) {
       bridgeServer = null;
       currentBridgePort = null;
       bridgeTarget = null;
-      if (!srv.listening) return resolve();
+      if (!srv.listening) {
+        try { srv.close(); } catch (_) {}
+        return resolve();
+      }
       logger.info(`[dsh-cloud-tunnel] Bridge server on 127.0.0.1:${closingPort} shutting down`);
       let done = false;
       const finish = () => {
@@ -968,18 +994,20 @@ export function apply(ctx) {
   }
 
   async function ensureBridge(targetDshPort, targetDshHost = "127.0.0.1", targetIsHttps = false) {
-    const localPort = Number(config.localPort) || 58000;
-    clearBridgeRetryTimer();
-    bridgeRetryAttempt = 0;
-    const sameTarget = bridgeTarget
-      && bridgeTarget.port === targetDshPort
-      && bridgeTarget.host === targetDshHost
-      && bridgeTarget.isHttps === targetIsHttps;
-    if (bridgeServer && bridgeServer.listening && currentBridgePort === localPort && sameTarget) {
-      bridgeError = null;
-      return true;
-    }
-    return await attemptBridge(targetDshPort, targetDshHost, targetIsHttps);
+    return enqueueBridgeOp(async () => {
+      const localPort = Number(config.localPort) || 58000;
+      clearBridgeRetryTimer();
+      bridgeRetryAttempt = 0;
+      const sameTarget = bridgeTarget
+        && bridgeTarget.port === targetDshPort
+        && bridgeTarget.host === targetDshHost
+        && bridgeTarget.isHttps === targetIsHttps;
+      if (bridgeServer && bridgeServer.listening && currentBridgePort === localPort && sameTarget) {
+        bridgeError = null;
+        return true;
+      }
+      return await attemptBridge(targetDshPort, targetDshHost, targetIsHttps);
+    });
   }
 
   async function attemptBridge(targetDshPort, targetDshHost = "127.0.0.1", targetIsHttps = false) {
@@ -1340,6 +1368,12 @@ export function apply(ctx) {
       };
       srv.once("error", onListenError);
       srv.listen(localPort, listenHost, () => {
+        if (isDisposing) {
+          try { srv.close(); } catch (_) {}
+          if (bridgeServer === srv) bridgeServer = null;
+          finish(false);
+          return;
+        }
         srv.off("error", onListenError);
         srv.on("error", (err) => {
           logger.error(`[dsh-cloud-tunnel] Bridge runtime error: ${err.message}`);
@@ -1362,6 +1396,7 @@ export function apply(ctx) {
     const routeDisposers = [];
     let selfCheckTimer = null;
     webCtx.effect(() => () => {
+      onBridgeRecovered = null;
       if (selfCheckTimer) {
         clearTimeout(selfCheckTimer);
         selfCheckTimer = null;
@@ -1422,7 +1457,7 @@ export function apply(ctx) {
       }
       if (admission && typeof admission === "object") {
         if (admission.peer) return true;
-        if (typeof admission.rejection === "number") {
+        if (Number.isInteger(admission.rejection) && admission.rejection >= 400 && admission.rejection <= 599) {
           res.writeHead(admission.rejection, { "Content-Type": "application/json", "Cache-Control": "no-store" });
           res.end(JSON.stringify({ error: admission.rejection === 401 ? "Unauthorized" : "Forbidden" }));
           return false;
@@ -1455,7 +1490,13 @@ export function apply(ctx) {
             return;
           }
           try {
-            resolve(JSON.parse(body || "{}"));
+            const parsed = JSON.parse(body || "{}");
+            if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+              sendJson(res, 400, { error: "请求体必须是 JSON 对象" });
+              resolve(null);
+              return;
+            }
+            resolve(parsed);
           } catch (e) {
             sendJson(res, 400, { error: `JSON 解析失败: ${e.message}` });
             resolve(null);
@@ -1548,6 +1589,8 @@ export function apply(ctx) {
       selfCheckTail = task.catch(() => {});
       return task;
     }
+
+    onBridgeRecovered = () => { if (!isDisposing) runDshAuthSelfCheck(); };
 
     const registerRoute = (route) => {
       routeDisposers.push(webCtx.webServer.register({
@@ -1655,7 +1698,7 @@ export function apply(ctx) {
         const bridgeOk = await ensureBridge(dshPort, dshHost, dshIsHttps);
         reconnectAttempts = 0;
         if (config.enabled) {
-          startSsh();
+          await startSshIfBridgeUp();
         } else {
           await stopSsh(true);
         }
@@ -1706,7 +1749,7 @@ export function apply(ctx) {
         if (!wasEnabled) logger.info(`[dsh-cloud-tunnel] Config saved: changed fields: enabled`);
         reconnectAttempts = 0;
         await ensureBridge(dshPort, dshHost, dshIsHttps);
-        startSsh();
+        await startSshIfBridgeUp();
         sendJson(res, 200, { success: true, status: sshStatus });
       }
     });
@@ -1746,7 +1789,7 @@ export function apply(ctx) {
         reconnectAttempts = 0;
         if (config.enabled) {
           await ensureBridge(dshPort, dshHost, dshIsHttps);
-          startSsh();
+          await startSshIfBridgeUp();
         } else {
           await stopSsh(true);
         }
@@ -1835,8 +1878,8 @@ export function apply(ctx) {
         logger.info(`[dsh-cloud-tunnel] Config saved: changed fields: enabled`);
         return;
       }
-      if (!isDisposing && bridgeOk && config.autoStart && config.enabled) {
-        startSsh();
+      if (!isDisposing && config.autoStart && config.enabled) {
+        startSshIfBridgeUp();
       }
     });
   });
@@ -1846,7 +1889,7 @@ export function apply(ctx) {
     isDisposing = true;
     logger.info(`[dsh-cloud-tunnel] Plugin unloading: stopping SSH tunnel and bridge`);
     clearBridgeRetryTimer();
-    await Promise.all([stopSsh(false), closeBridgeServer()]);
+    await Promise.all([stopSsh(false), enqueueBridgeOp(() => closeBridgeServer())]);
     cleanupStaleAskpassFiles();
     logger.info(`[dsh-cloud-tunnel] Disposed cleanly.`);
   }, "dsh-cloud-tunnel: lifecycle");
