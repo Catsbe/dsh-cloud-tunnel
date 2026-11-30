@@ -4,6 +4,9 @@
   "description": "通用云服务器 SSH 穿透 + mTLS 局域网/公网双轨访问插件",
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test test/"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
