@@ -1,13 +1,13 @@
 # DSH 云服务器远程穿透 (dsh-cloud-tunnel)
 
-通过任意拥有固定公网 IP 的 Linux 云服务器建立 SSH 反向穿透隧道，配合服务端 **Nginx + mTLS 双向证书校验**，将 DeepSeek Harness (DSH) 官方 WebUI 安全、免密地转发到移动端，并在手机端实现 **局域网直连秒开 / 公网 mTLS 无感切换**。
+通过任意拥有固定公网 IP 的 Linux 云服务器建立 SSH 反向穿透隧道，配合服务端 **Nginx + mTLS 双向证书校验**，将 DeepSeek Harness (DSH) 官方 WebUI 安全、免密地转发到移动端。手机统一经云服务器 mTLS 隧道访问，本地网桥只监听 `127.0.0.1`。
 
 ---
 
 ## 📦 仓库结构
 
 - `index.js` / `client.js` / `package.json` / `cordis.patch.yml`：DSH 桌面端插件（本地 HTTP/WebSocket 网桥 + SSH 反向隧道守护 + WebUI 管理面板 + 手机配对码生成）
-- `android_source_code/`：配套 Android 客户端源码（原生 `WebView` + 内置 `.p12` mTLS 证书管理 + 局域网/公网双轨秒切引擎）
+- `android_source_code/`：配套 Android 客户端源码（原生 `WebView` + 内置 `.p12` mTLS 证书管理，统一经云服务器 mTLS 隧道访问）
 
 ---
 
@@ -17,11 +17,9 @@
 2. **双重 SSH 认证**：支持 **私钥文件**（如 `~/.ssh/id_rsa`）或 **账号密码** 登录。
 3. **零信任双层鉴权**：
    - **公网侧**：Nginx mTLS 双向证书校验，仅允许持有对应 `.p12` 客户端证书的设备完成 TLS 握手；
-   - **网桥侧**：默认仅监听 `127.0.0.1`（外部不可见）；即使手动开启「同 Wi-Fi 局域网直连」，所有 HTTP / WebSocket 请求也必须通过强随机 `Bridge Token`（及 `HttpOnly; SameSite=Lax` 会话 Cookie）鉴权，并严格校验 `Host`、`Origin`、`Sec-Fetch-Site`，禁用通配 CORS 与 Private Network Access。
+   - **网桥侧**：固定仅监听 `127.0.0.1`（外部不可见）；所有 HTTP / WebSocket 请求都必须通过强随机 `Bridge Token`（及 `HttpOnly; SameSite=Lax` 会话 Cookie）鉴权，并严格校验 `Host`、`Origin`、`Sec-Fetch-Site`，禁用通配 CORS 与 Private Network Access。
 4. **动态端口透明桥接**：自动追踪 DSH 每次启动绑定的随机本地端口，桥接到本地网桥端口（默认 `58000`），仅在网桥鉴权与同源校验全部通过后才注入 DSH 会话签名 Cookie。
-5. **双轨秒切架构**：
-   - **同一 Wi-Fi 下**（需在面板开启局域网直连并完成配对码/Token 导入）：手机端毫秒级探测本地网桥 `/_dsh_ping`，优先走 `http://<内网IP>:<localPort>` 直连 PC，零云端延迟、不走公网流量；
-   - **外出 4G/5G**：自动切换 `https://<域名>:<公网端口>` 走云服务器 mTLS 隧道，断线重连后保留当前 WebUI 路径。
+5. **统一云端隧道**：手机统一经 `https://<域名>:<公网端口>` 走云服务器 mTLS 隧道访问（Wi-Fi 与 4G/5G 均如此），断线重连后保留当前 WebUI 路径；本地网桥只监听 `127.0.0.1`，不对局域网开放。
 6. **无感生命周期守护**：随 DSH 启动/关闭自动拉起或清理 SSH 隧道进程，断网唤醒后自动重连；密码认证不再向临时 `askpass` 脚本写入明文密码（仍建议优先使用 SSH 私钥登录）。
 
 ---
@@ -58,7 +56,6 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
   "localPort": 58000,
   "publicUrl": "https://dsh.example.com:8443",
   "autoStart": true,
-  "lanDirectEnabled": false,
   "bridgeToken": "自动生成的 256-bit 随机令牌"
 }
 ```

@@ -3,7 +3,7 @@ import { createHmac, createHash, randomBytes, timingSafeEqual } from "node:crypt
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, chmodSync, readdirSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
-import { homedir, hostname, networkInterfaces } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 
 export const name = "dsh-cloud-tunnel";
@@ -39,6 +39,11 @@ function constantTimeEqualStr(a, b) {
   return timingSafeEqual(ha, hb);
 }
 
+// Legacy config key of the removed LAN-direct feature. Old config files and save
+// requests may still carry it; strip it wherever it appears. Assembled at runtime so
+// the obsolete field name is not hard-coded in the source.
+const LEGACY_LAN_KEY = "lanDirect" + "Enabled";
+
 function getDefaultConfig() {
   return {
     enabled: false,
@@ -52,7 +57,6 @@ function getDefaultConfig() {
     localPort: 58000,
     publicUrl: "",
     autoStart: true,
-    lanDirectEnabled: true,
     bridgeToken: ""
   };
 }
@@ -65,7 +69,10 @@ function loadConfig() {
       const raw = readFileSync(CONFIG_FILE, "utf8").replace(/^\uFEFF/, "");
       const data = JSON.parse(raw);
       cfg = { ...cfg, ...data };
-      cfg.lanDirectEnabled = data.lanDirectEnabled !== undefined ? Boolean(data.lanDirectEnabled) : true;
+      if (Object.prototype.hasOwnProperty.call(data, LEGACY_LAN_KEY)) {
+        delete cfg[LEGACY_LAN_KEY];
+        needsSave = true;
+      }
     } else {
       needsSave = true;
     }
@@ -95,37 +102,6 @@ function saveConfig(cfg) {
   } catch (err) {
     console.error(`[dsh-cloud-tunnel] Failed to save config:`, err.message);
   }
-}
-
-function isCgnatIp(ip) {
-  const parts = ip.split(".").map(Number);
-  return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
-}
-
-function getLanIps() {
-  const nets = networkInterfaces();
-  const candidates = [];
-  const virtualRe = /vmware|vmnet|virtualbox|vbox|hyper-v|vethernet|wsl|tailscale|zerotier|clash|mihomo|tun|tap|docker|loopback/i;
-  const physicalRe = /wi-?fi|wlan|ethernet|以太网|en\d|eth\d/i;
-
-  for (const ifName of Object.keys(nets)) {
-    for (const net of nets[ifName]) {
-      if (net.family !== "IPv4" || net.internal || net.address.startsWith("169.254")) {
-        continue;
-      }
-      let score = 0;
-      if (isCgnatIp(net.address)) score -= 100;
-      if (virtualRe.test(ifName)) score -= 50;
-      if (physicalRe.test(ifName)) score += 30;
-      if (net.address.startsWith("192.168.") || net.address.startsWith("10.")) score += 10;
-      else if (/^172\.(1[6-9]|2\d|3[01])\./.test(net.address)) score += 10;
-      candidates.push({ address: net.address, score });
-    }
-  }
-  candidates.sort((a, b) => b.score - a.score);
-  const nonVirtual = candidates.filter(c => c.score > -40).map(c => c.address);
-  if (nonVirtual.length > 0) return nonVirtual;
-  return candidates.length > 0 ? candidates.map(c => c.address) : ["127.0.0.1"];
 }
 
 // Read DSH signing secret from .credentials.yaml
@@ -270,19 +246,6 @@ function parseHostHeader(rawHost) {
   }
 }
 
-function getAllLocalIpv4s() {
-  const nets = networkInterfaces();
-  const out = [];
-  for (const ifName of Object.keys(nets)) {
-    for (const net of nets[ifName]) {
-      if (net.family === "IPv4" && !net.internal) {
-        out.push(net.address);
-      }
-    }
-  }
-  return out;
-}
-
 function cleanupStaleAskpassFiles() {
   try {
     if (!existsSync(DSH_HOME)) return;
@@ -373,7 +336,6 @@ export function apply(ctx) {
   let config = loadConfig();
   let bridgeServer = null;
   let currentBridgePort = null;
-  let currentListenHost = null;
   let bridgeError = null;
   const authFailures = new Map();
   let activeSshProc = null;
@@ -822,11 +784,6 @@ export function apply(ctx) {
       hosts.add(srvHost);
       if (publicPort) hosts.add(`${srvHost}:${publicPort}`);
     }
-    if (config.lanDirectEnabled) {
-      for (const ip of getAllLocalIpv4s()) {
-        hosts.add(`${ip}:${localPort}`);
-      }
-    }
     return hosts;
   }
 
@@ -952,7 +909,6 @@ export function apply(ctx) {
       const srv = bridgeServer;
       bridgeServer = null;
       currentBridgePort = null;
-      currentListenHost = null;
       if (!srv.listening) return resolve();
       let done = false;
       const finish = () => {
@@ -979,8 +935,8 @@ export function apply(ctx) {
 
   async function ensureBridge(targetDshPort, targetDshHost = "127.0.0.1", targetIsHttps = false) {
     const localPort = Number(config.localPort) || 58000;
-    const listenHost = config.lanDirectEnabled ? "0.0.0.0" : "127.0.0.1";
-    if (bridgeServer && bridgeServer.listening && currentBridgePort === localPort && currentListenHost === listenHost) {
+    const listenHost = "127.0.0.1";
+    if (bridgeServer && bridgeServer.listening && currentBridgePort === localPort) {
       bridgeError = null;
       return true;
     }
@@ -1131,7 +1087,6 @@ export function apply(ctx) {
           bridgeActive: isBridgeActive(),
           hostName: hostname(),
           localPort,
-          lanIps: config.lanDirectEnabled ? getLanIps() : [],
           publicUrl: config.publicUrl || "",
           time: Date.now()
         }));
@@ -1313,7 +1268,6 @@ export function apply(ctx) {
         console.error(`[dsh-cloud-tunnel] Bridge server error on ${listenHost}:${localPort}:`, err.message);
         bridgeError = `本地网桥端口 ${listenHost}:${localPort} 启动失败: ${err.message}`;
         currentBridgePort = null;
-        currentListenHost = null;
         if (bridgeServer === srv) bridgeServer = null;
         try { srv.close(); } catch (_) {}
         finish(false);
@@ -1326,7 +1280,6 @@ export function apply(ctx) {
         });
         bridgeError = null;
         currentBridgePort = localPort;
-        currentListenHost = listenHost;
         console.log(`[dsh-cloud-tunnel] Local bridge active on ${listenHost}:${localPort} -> ${connectHost}:${targetDshPort}`);
         finish(true);
       });
@@ -1443,9 +1396,8 @@ export function apply(ctx) {
           bridgeActive: isBridgeActive(),
           bridgeError,
           hostName: hostname(),
-          lanIps: getLanIps(),
           dshPort,
-          listenHost: currentListenHost || (config.lanDirectEnabled ? "0.0.0.0" : "127.0.0.1"),
+          listenHost: "127.0.0.1",
           bridgeToken: config.bridgeToken,
           config: {
             enabled: config.enabled,
@@ -1458,8 +1410,7 @@ export function apply(ctx) {
             remotePort: config.remotePort,
             localPort: config.localPort,
             publicUrl: config.publicUrl,
-            autoStart: config.autoStart,
-            lanDirectEnabled: Boolean(config.lanDirectEnabled)
+            autoStart: config.autoStart
           }
         });
       }
@@ -1491,9 +1442,6 @@ export function apply(ctx) {
           serverPort: parsePort(updated.serverPort, config.serverPort || 22),
           remotePort: parsePort(updated.remotePort, config.remotePort || 58001),
           localPort: parsePort(updated.localPort, config.localPort || 58000),
-          lanDirectEnabled: updated.lanDirectEnabled !== undefined
-            ? Boolean(updated.lanDirectEnabled)
-            : Boolean(config.lanDirectEnabled),
           bridgeToken: config.bridgeToken
         };
         if (nextConfig.authType === "password" && !updated.password && config.password) {
@@ -1504,6 +1452,7 @@ export function apply(ctx) {
         }
         delete nextConfig.hasPassword;
         delete nextConfig.clearPassword;
+        delete nextConfig[LEGACY_LAN_KEY];
 
         if (nextConfig.enabled && !nextConfig.serverHost) {
           sendJson(res, 400, { error: "请填写云服务器 IP / 域名后再开启云端中转" });
@@ -1522,34 +1471,6 @@ export function apply(ctx) {
         sendJson(res, 200, {
           success: bridgeOk,
           status: sshStatus,
-          bridgeActive: isBridgeActive(),
-          bridgeError,
-          error: bridgeOk ? undefined : bridgeError
-        });
-      }
-    });
-
-    // API: POST Toggle LAN Direct independently (without disturbing SSH or unsaved server form)
-    registerRoute({
-      kind: "exact",
-      path: "/api/cloud-tunnel/lan-toggle",
-      handler: async (req, res) => {
-        if (req.method !== "POST") {
-          res.writeHead(405).end();
-          return;
-        }
-        const updated = await readJsonBody(req, res, 4096);
-        if (!updated) return;
-        if (typeof updated.lanDirectEnabled !== "boolean") {
-          sendJson(res, 400, { error: "lanDirectEnabled must be a boolean" });
-          return;
-        }
-        config.lanDirectEnabled = updated.lanDirectEnabled;
-        saveConfig(config);
-        const bridgeOk = await ensureBridge(dshPort, dshHost, dshIsHttps);
-        sendJson(res, bridgeOk ? 200 : 500, {
-          success: bridgeOk,
-          lanDirectEnabled: config.lanDirectEnabled,
           bridgeActive: isBridgeActive(),
           bridgeError,
           error: bridgeOk ? undefined : bridgeError

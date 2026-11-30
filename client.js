@@ -375,7 +375,6 @@ window.__ModuleLoader__.load({
       var [showToken, setShowToken] = React.useState(false);
       var [rotating, setRotating] = React.useState(false);
       var [toggling, setToggling] = React.useState(false);
-      var [lanToggling, setLanToggling] = React.useState(false);
       var [requestError, setRequestError] = React.useState("");
       var [showServerForm, setShowServerForm] = React.useState(false);
 
@@ -445,10 +444,7 @@ window.__ModuleLoader__.load({
           publicUrl: String(merged.publicUrl || "").trim(),
           serverPort: Number(merged.serverPort) || 22,
           remotePort: Number(merged.remotePort) || 58001,
-          localPort: Number(merged.localPort) || 58000,
-          lanDirectEnabled: data && data.config && data.config.lanDirectEnabled !== undefined
-            ? Boolean(data.config.lanDirectEnabled)
-            : true
+          localPort: Number(merged.localPort) || 58000
         });
         fetch("/api/cloud-tunnel/config", {
           method: "POST",
@@ -465,25 +461,6 @@ window.__ModuleLoader__.load({
           })
           .catch(err => setRequestError("保存配置失败：" + (err.message || "网络错误")))
           .finally(() => setSaving(false));
-      }
-
-      function handleLanToggle() {
-        if (lanToggling || loading) return;
-        var currentLan = data && data.config && data.config.lanDirectEnabled !== undefined
-          ? Boolean(data.config.lanDirectEnabled)
-          : true;
-        var nextVal = !currentLan;
-        setLanToggling(true);
-        setRequestError("");
-        fetch("/api/cloud-tunnel/lan-toggle", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ lanDirectEnabled: nextVal })
-        })
-          .then(readJsonOrError)
-          .then(() => fetchStatus(false))
-          .catch(err => setRequestError("切换局域网服务失败：" + (err.message || "网络错误")))
-          .finally(() => setLanToggling(false));
       }
 
       function handleRotateToken() {
@@ -592,14 +569,9 @@ window.__ModuleLoader__.load({
       }
 
       var status = data && data.status ? data.status : "unknown";
-      var bridgeActive = Boolean(data && data.bridgeActive);
       var bridgeError = data && data.bridgeError ? data.bridgeError : "";
       var lastError = requestError || bridgeError || (data && data.lastError && status !== "connected" ? data.lastError : "");
-      var lanIps = (data && data.lanIps && data.lanIps.length) ? data.lanIps : ["127.0.0.1"];
-      var lanIp = lanIps[0];
       var liveConfig = (data && data.config) ? data.config : {};
-      var localPort = form.localPort || liveConfig.localPort || 58000;
-      var lanDirectEnabled = liveConfig.lanDirectEnabled !== undefined ? Boolean(liveConfig.lanDirectEnabled) : true;
       var cloudEnabled = Boolean(liveConfig.enabled);
       var wanUrl = form.publicUrl !== undefined ? form.publicUrl : (liveConfig.publicUrl || "");
       var cloudTunnelButtonText = toggling
@@ -618,15 +590,12 @@ window.__ModuleLoader__.load({
           : (cloudEnabled && status === "error")
             ? "#ef4444"
             : "#2563eb";
-      var lanUrl = "http://" + lanIp + ":" + localPort + "/";
       var bridgeToken = (data && data.bridgeToken) ? data.bridgeToken : "";
       var pairingCode = "";
       try {
         if (bridgeToken) {
           var cfgObj = {
             name: (data && data.hostName) ? data.hostName : "我的 DSH 电脑",
-            localPort: Number(localPort) || 58000,
-            lanUrls: lanDirectEnabled ? lanIps.map(ip => "http://" + ip + ":" + localPort) : [],
             wanUrl: wanUrl,
             token: bridgeToken
           };
@@ -645,9 +614,7 @@ window.__ModuleLoader__.load({
             ? "#f59e0b"
             : (status === "error" || bridgeError)
               ? "#ef4444"
-              : status === "unknown"
-                ? "#64748b"
-                : (lanDirectEnabled ? (bridgeActive ? "#38bdf8" : "#f59e0b") : "#64748b");
+              : "#64748b";
       var statusText = loading && !data
         ? "正在读取状态..."
         : status === "connected"
@@ -660,7 +627,7 @@ window.__ModuleLoader__.load({
                 ? "本地网桥异常"
                 : status === "unknown"
                   ? "状态未知"
-                  : (lanDirectEnabled ? (bridgeActive ? "局域网直连已就绪" : "局域网网桥启动中") : "未开启远程");
+                  : "未开启远程";
 
       return React.createElement("div", {
         style: {
@@ -778,8 +745,7 @@ window.__ModuleLoader__.load({
                 React.createElement("div", { key: "qt2", style: { fontSize: "12px", color: "#cbd5e1", lineHeight: "1.45" } },
                   "打开手机「DSH 云端直连」App 点击扫码，自动填入所有连接地址与认证令牌，无需手动填写："),
                 React.createElement("div", { key: "qt3", style: { fontSize: "11px", color: "#94a3b8", lineHeight: "1.5" } }, [
-                  React.createElement("div", { key: "q-lan" }, "📶 同 Wi-Fi 直连：" + (lanDirectEnabled ? ("已包含 (" + lanIp + ":" + localPort + ")") : "未开启")),
-                  React.createElement("div", { key: "q-wan" }, "☁️ 云端中转：" + (wanUrl ? wanUrl : "未配置（外网 4G/5G 时才需要）"))
+                  React.createElement("div", { key: "q-wan" }, "☁️ 云端中转：" + (wanUrl ? wanUrl : "未配置（手机远程访问必填）"))
                 ]),
                 React.createElement("div", { key: "qr-btns", style: { display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "2px" } }, [
                   pairingCode ? React.createElement("button", {
@@ -815,53 +781,21 @@ window.__ModuleLoader__.load({
               }, copied === "token" ? "✓ 已复制" : "复制")
             ]) : null,
 
-            // Two Connection Modes Card
+            // Cloud Server Relay Card (the only remote path; the local bridge is loopback-only)
             React.createElement("div", {
               key: "modes-box",
               style: { display: "flex", flexDirection: "column", gap: "10px", background: "#1e293b", padding: "12px 14px", borderRadius: "10px", border: "1px solid rgba(255,255,255,0.08)" }
             }, [
-              // Mode 1: Same Wi-Fi Direct
-              React.createElement("div", {
-                key: "m-lan",
-                style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px" }
-              }, [
-                React.createElement("div", { key: "ml-txt", style: { flex: 1 } }, [
-                  React.createElement("div", { key: "ml-1", style: { fontSize: "13px", fontWeight: "600", color: "#f8fafc" } }, "📶 方式一：同一 Wi-Fi 下令牌直连"),
-                  React.createElement("div", { key: "ml-2", style: { fontSize: "11px", color: "#94a3b8", marginTop: "2px" } },
-                    lanDirectEnabled
-                      ? ("已开启（" + lanUrl + "）— 同一 Wi-Fi 的手机扫上方二维码即可凭令牌秒连")
-                      : "已关闭 — 仅允许下方云服务器隧道访问，同一 Wi-Fi 下无法扫描发现本机")
-                ]),
-                React.createElement("button", {
-                  key: "lan-tgl-btn",
-                  onClick: handleLanToggle,
-                  disabled: lanToggling,
-                  style: {
-                    background: lanDirectEnabled ? (bridgeActive ? "#10b981" : "#f59e0b") : "#475569",
-                    color: "#fff",
-                    border: "none",
-                    borderRadius: "20px",
-                    padding: "5px 14px",
-                    fontSize: "12px",
-                    fontWeight: "600",
-                    whiteSpace: "nowrap",
-                    cursor: lanToggling ? "not-allowed" : "pointer",
-                    opacity: lanToggling ? 0.7 : 1
-                  }
-                }, lanToggling ? "处理中..." : (lanDirectEnabled ? "已开启" : "已关闭"))
-              ]),
-
-              // Mode 2: Cloud Server Relay
               React.createElement("div", {
                 key: "m-wan",
-                style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px", borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: "10px" }
+                style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px" }
               }, [
                 React.createElement("div", { key: "mw-txt", style: { flex: 1 } }, [
-                  React.createElement("div", { key: "mw-1", style: { fontSize: "13px", fontWeight: "600", color: "#f8fafc" } }, "☁️ 方式二：云服务器中转（外网 4G/5G）"),
+                  React.createElement("div", { key: "mw-1", style: { fontSize: "13px", fontWeight: "600", color: "#f8fafc" } }, "☁️ 云服务器中转（mTLS 隧道）"),
                   React.createElement("div", { key: "mw-2", style: { fontSize: "11px", color: "#94a3b8", marginTop: "2px" } },
                     wanUrl
                       ? ("公网地址: " + wanUrl + "（手机端需选定 .p12 证书连接）")
-                      : "未填写公网地址；外出通过 4G/5G 访问时请在下方配置服务器并开启")
+                      : "未填写公网地址；手机远程访问请在下方配置服务器并开启")
                 ]),
                 React.createElement("button", {
                   key: "tgl-btn",
@@ -903,7 +837,7 @@ window.__ModuleLoader__.load({
               }
             }, [
               React.createElement("span", { key: "sl", style: { fontWeight: "600" } },
-                "⚙️ 云服务器中转配置" + (form.serverHost ? ("（" + form.serverHost + "）") : "（仅外网 4G/5G 需要，同 Wi-Fi 可不填）")),
+                "⚙️ 云服务器中转配置" + (form.serverHost ? ("（" + form.serverHost + "）") : "（手机远程访问需填写）")),
               React.createElement("span", { key: "sr", style: { color: "#94a3b8" } }, showServerForm ? "收起 ▲" : "展开设置 ▼")
             ]),
 
@@ -912,7 +846,7 @@ window.__ModuleLoader__.load({
               key: "form",
               style: { display: "flex", flexDirection: "column", gap: "10px", background: "rgba(255,255,255,0.03)", padding: "14px", borderRadius: "10px", border: "1px solid rgba(255,255,255,0.06)" }
             }, [
-              React.createElement("div", { key: "sec-t", style: { fontSize: "12px", color: "#94a3b8" } }, "只在同 Wi-Fi 下使用可不填；需要外网 4G/5G 远程访问时，请填写云服务器信息并保存："),
+              React.createElement("div", { key: "sec-t", style: { fontSize: "12px", color: "#94a3b8" } }, "手机统一经云服务器 mTLS 隧道访问，请填写云服务器信息并保存："),
 
               // Host & Port
               React.createElement("div", { key: "row1", style: { display: "grid", gridTemplateColumns: "2fr 1fr", gap: "8px" } }, [
@@ -1083,11 +1017,7 @@ window.__ModuleLoader__.load({
     function useTunnelSummary() {
       var [summary, setSummary] = React.useState({
         status: "disconnected",
-        lanDirectEnabled: true,
-        bridgeActive: false,
-        hasError: false,
-        lanIp: "",
-        localPort: 58000
+        hasError: false
       });
 
       React.useEffect(() => {
@@ -1100,14 +1030,9 @@ window.__ModuleLoader__.load({
             })
             .then(d => {
               if (!mounted || !d) return;
-              var cfg = d.config || {};
               setSummary({
                 status: d.status || "disconnected",
-                lanDirectEnabled: cfg.lanDirectEnabled !== undefined ? Boolean(cfg.lanDirectEnabled) : true,
-                bridgeActive: Boolean(d.bridgeActive),
-                hasError: Boolean(d.bridgeError || (d.status === "error")),
-                lanIp: (d.lanIps && d.lanIps[0]) ? d.lanIps[0] : "",
-                localPort: cfg.localPort || 58000
+                hasError: Boolean(d.bridgeError || (d.status === "error"))
               });
             })
             .catch(() => {
@@ -1135,9 +1060,6 @@ window.__ModuleLoader__.load({
       }
       if (summary.hasError) {
         return { color: "#ef4444", label: "远程连接异常（点击查看）" };
-      }
-      if (summary.lanDirectEnabled && summary.bridgeActive) {
-        return { color: "#38bdf8", label: "局域网直连已就绪" };
       }
       return { color: "#64748b", label: "未开启远程访问" };
     }
@@ -1235,9 +1157,7 @@ window.__ModuleLoader__.load({
               React.createElement("span", { key: "txt" }, disp.label)
             ]),
             React.createElement("div", { key: "sub", style: { fontSize: "12px", opacity: 0.78 } },
-              summary.lanDirectEnabled && summary.lanIp
-                ? ("局域网地址：http://" + summary.lanIp + ":" + summary.localPort + "/")
-                : "打开控制面板即可查看手机扫码绑定二维码、切换局域网直连或配置云服务器中转")
+              "手机统一经云服务器 mTLS 隧道访问；打开控制面板即可查看扫码绑定二维码或配置中转")
           ]),
           React.createElement("button", {
             key: "open",
