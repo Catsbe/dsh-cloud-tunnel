@@ -377,6 +377,11 @@ window.__ModuleLoader__.load({
       var [toggling, setToggling] = React.useState(false);
       var [requestError, setRequestError] = React.useState("");
       var [showServerForm, setShowServerForm] = React.useState(false);
+      // 脚本抽屉的「想看」意图与脚本请求序号放在 ref 里：handleSave 的 .then 在保存完成时才执行，
+      // 那时闭包里的 showScript 可能已过期，读 ref 才能拿到当下真实状态；
+      // 序号用来丢弃晚到的旧请求结果，避免旧端口的脚本被写回抽屉。
+      var scriptWantedRef = React.useRef(false);
+      var scriptReqSeqRef = React.useRef(0);
 
       function fetchStatus(forceSyncForm) {
         return fetch("/api/cloud-tunnel/status")
@@ -432,7 +437,7 @@ window.__ModuleLoader__.load({
         var merged = Object.assign({}, form, { enabled: currentEnabled }, overrideFields || {});
         if (merged.enabled && (!merged.serverHost || !String(merged.serverHost).trim())) {
           setShowServerForm(true);
-          setRequestError("请先填写云服务器 IP / 域名，再保存并连接");
+          setRequestError("请先填写云服务器 IP / 域名，再保存");
           return;
         }
         setSaving(true);
@@ -454,6 +459,8 @@ window.__ModuleLoader__.load({
           .then(readJsonOrError)
           .then(res => {
             if (res && res.error) setRequestError(res.error);
+            // 配置已落盘：服务端脚本按已保存配置生成，旧脚本缓存必须作废
+            invalidateScript();
             return fetchStatus(true);
           })
           .then(() => {
@@ -550,22 +557,47 @@ window.__ModuleLoader__.load({
         }
       }
 
-      function loadScript() {
-        if (serverScript) {
-          setShowScript(!showScript);
-          return;
-        }
-        setRequestError("");
-        fetch("/api/cloud-tunnel/server-script")
+      // 拉取最新服务端脚本；只有最新一次请求的结果才生效（见 scriptReqSeqRef）。
+      function fetchScript() {
+        var seq = ++scriptReqSeqRef.current;
+        scriptWantedRef.current = true;
+        return fetch("/api/cloud-tunnel/server-script")
           .then(r => {
             if (!r.ok) throw new Error("HTTP " + r.status);
             return r.text();
           })
           .then(txt => {
+            if (seq !== scriptReqSeqRef.current) return;
             setServerScript(txt);
             setShowScript(true);
           })
-          .catch(err => setRequestError("获取配置脚本失败：" + (err.message || "网络错误")));
+          .catch(err => {
+            if (seq !== scriptReqSeqRef.current) return;
+            // 获取失败就收起并清空，绝不留着可能过期的旧脚本给用户复制
+            scriptWantedRef.current = false;
+            setServerScript("");
+            setShowScript(false);
+            setRequestError("获取配置脚本失败：" + (err.message || "网络错误"));
+          });
+      }
+
+      // 「📜 配置脚本」按钮：抽屉已展开 = 收起；未展开 = 每次都重新获取最新脚本再展开。
+      function loadScript() {
+        if (showScript) {
+          scriptReqSeqRef.current++; // 作废仍在途的刷新请求，免得收起后又被弹开
+          scriptWantedRef.current = false;
+          setShowScript(false);
+          return;
+        }
+        setRequestError("");
+        fetchScript();
+      }
+
+      // 保存成功后调用：先清空旧脚本，抽屉开着（或正在打开）就立即按新配置重新获取。
+      function invalidateScript() {
+        scriptReqSeqRef.current++;
+        setServerScript("");
+        if (scriptWantedRef.current) fetchScript();
       }
 
       var status = data && data.status ? data.status : "unknown";
@@ -956,6 +988,22 @@ window.__ModuleLoader__.load({
                     cursor: "pointer"
                   }
                 }, saving ? "处理中..." : "保存并连接"),
+                // 仅保存：沿用当前 enabled 开关（不主动连接也不断开），便于新服务器未就绪时先保存再生成脚本
+                React.createElement("button", {
+                  key: "save-only",
+                  onClick: () => handleSave(),
+                  disabled: saving,
+                  title: "保存配置，不改变隧道连接开关（隧道已开启时会按新配置自动重连一次）",
+                  style: {
+                    background: "#334155",
+                    border: "none",
+                    borderRadius: "6px",
+                    color: "#f8fafc",
+                    padding: "8px 12px",
+                    fontSize: "12px",
+                    cursor: "pointer"
+                  }
+                }, "仅保存"),
                 React.createElement("button", {
                   key: "reconn",
                   onClick: handleReconnect,
@@ -991,16 +1039,21 @@ window.__ModuleLoader__.load({
               key: "script-box",
               style: { background: "#020617", border: "1px solid #334155", borderRadius: "8px", padding: "12px" }
             }, [
-              React.createElement("div", { style: { display: "flex", justifyContent: "space-between", marginBottom: "8px" } }, [
-                React.createElement("span", { style: { fontSize: "11px", color: "#94a3b8" } }, "复制并在您的云服务器运行此脚本："),
+              React.createElement("div", { key: "script-head", style: { display: "flex", justifyContent: "space-between", marginBottom: "8px" } }, [
+                React.createElement("span", { key: "l", style: { fontSize: "11px", color: "#94a3b8" } }, "复制并在您的云服务器运行此脚本："),
                 React.createElement("button", {
+                  key: "c",
                   onClick: () => copyText(serverScript, "script"),
+                  disabled: !serverScript,
                   style: { background: "#334155", border: "none", borderRadius: "4px", color: "#fff", fontSize: "10px", padding: "2px 6px", cursor: "pointer" }
                 }, copied === "script" ? "✓ 已复制" : "复制全部脚本")
               ]),
+              React.createElement("div", { key: "script-hint", style: { fontSize: "11px", color: "#fbbf24", lineHeight: "1.45", marginBottom: "8px" } },
+                "脚本按已保存的配置生成；改了地址或端口请先点「仅保存」或「保存并连接」"),
               React.createElement("pre", {
+                key: "script-pre",
                 style: { margin: 0, fontSize: "11px", color: "#94a3b8", maxHeight: "160px", overflowY: "auto", whiteSpace: "pre-wrap" }
-              }, serverScript)
+              }, serverScript || "正在按已保存的配置重新获取脚本...")
             ]) : null
           ])
         ])

@@ -55,7 +55,10 @@ test("a failing `nginx -t` removes the new site config and exits non-zero", asyn
   assert.ok(!/nginx -t\s*&&\s*systemctl reload nginx/.test(s), "`nginx -t && reload` does not stop the script under set -e");
   const m = s.match(/if\s+!\s+nginx\s+-t[\s\S]{0,400}?\bfi\b/);
   assert.ok(m, "script must branch on `if ! nginx -t`");
-  assert.match(m[0], /rm\s+-f\s+[^\n]*dsh_8443\.conf/, "on failure the generated conf must be removed");
+  // 卡 T12：配置文件名固定为 dsh_cloud_tunnel.conf；失败时删掉新配置并放回原有配置（实跑见 card9）
+  assert.match(m[0], /restore_old_nginx_confs/, "on failure the generated conf must be removed and the previous one restored");
+  assert.match(s, /restore_old_nginx_confs\(\)\s*\{\s*\n\s*rm\s+-f\s+"\$DSH_NGINX_CONF"/, "restore must remove the generated conf");
+  assert.match(s, /DSH_NGINX_CONF=\/etc\/nginx\/conf\.d\/dsh_cloud_tunnel\.conf/);
   assert.match(m[0], /exit\s+1/, "on failure the script must exit 1");
 });
 

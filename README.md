@@ -66,14 +66,14 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
 在全新 Linux 服务器上，点击插件面板中的 **「📜 配置脚本」** 按钮复制自动生成的初始化脚本并运行，即可完成：
 1. 自动识别包管理器并安装 Nginx 与 OpenSSL（支持 `apt-get` / `dnf` / `yum`，覆盖 Ubuntu / Debian / Alibaba Cloud Linux / RHEL 系）；要求 OpenSSH ≥ 7.8、OpenSSL ≥ 1.1.1，安装任何软件之前先检查 OpenSSH 和已装的 OpenSSL（没装的 OpenSSL 装完立即检查），CentOS 7 / Ubuntu 18.04 / Alibaba Cloud Linux 2 会在开头直接报错退出；
 2. 生成私有 CA（`/etc/nginx/dsh_mtls/ca.crt`）与手机端证书（`/etc/nginx/dsh_mtls/dsh-client.p12`，密码经 `P12_PASS` 环境变量传递、不出现在命令行参数中，未设置时自动随机生成并在脚本末尾输出）；
-3. 配置 Nginx mTLS 双向校验与 WebSocket 反向代理到 `127.0.0.1:<remotePort>`；`nginx -t` 写入后立即校验，**失败会自动删除刚写入的配置并退出**，不会把坏配置留在 `conf.d` 里导致下次 Nginx 起不来；
+3. 配置 Nginx mTLS 双向校验与 WebSocket 反向代理到 `127.0.0.1:<remotePort>`，配置文件固定为 `/etc/nginx/conf.d/dsh_cloud_tunnel.conf`（换端口重跑会自动清掉旧版本留下的 `dsh_<端口>.conf`，只认引用了 `dsh_mtls/ca.crt` 的文件）；`nginx -t` 写入后立即校验，reload 之后再确认公网端口确实由 nginx 监听、`error.log` 没有新增 `[emerg]`，**任一失败都会撤销本次 Nginx 配置（放回原有配置）并退出 1**，不会把坏配置留在 `conf.d` 里导致下次 Nginx 起不来；
 4. 创建专用隧道账号 `dshtunnel`（`nologin`，不可交互登录），其 `authorized_keys` 只允许 `127.0.0.1:<remotePort>` 这一条远程转发并禁止本地转发；脚本优先内置面板所填私钥对应的 `.pub` 公钥，找不到时要求先设置环境变量 `TUNNEL_PUBKEY`（电脑上的 SSH 公钥内容）；
-5. 配置 `sshd` 心跳（`sshd -t` 校验，失败自动撤销）；自动放行 ufw / firewalld 端口；SELinux 为 Enforcing 时自动打开 `httpd_can_network_connect` 并给非 443 公网端口打 `http_port_t` 标签；nginx 设为开机自启。
+5. 配置 `sshd` 心跳（`sshd -t` 校验，失败自动撤销）；自动放行 ufw / firewalld 端口；检测到手写 nftables 规则在 input 链有 reject/drop 兜底且没放行公网端口时，**只提示、不自动改防火墙**，结尾给出手动登记步骤；SELinux 为 Enforcing 时自动打开 `httpd_can_network_connect` 并给非 443 公网端口打 `http_port_t` 标签；nginx 设为开机自启。
 
 脚本运行完成后，**请在 DSH 面板把「服务器用户名」从 `root` 改为 `dshtunnel`**，确认隧道能连通后再考虑禁止 root 远程登录——这样电脑上的私钥不再等于服务器 root 权限。
 
 > **安全建议**：
-> - 请在云厂商控制台安全组及本机防火墙（脚本已自动处理 `ufw` / `firewalld`，其他防火墙需手动放行）中放行你的公网 mTLS 端口（如 `8443/tcp`）。
+> - 请在云厂商控制台安全组及本机防火墙（脚本已自动处理 `ufw` / `firewalld`；手写 nftables 等其他防火墙需手动放行，脚本检测到 nftables 兜底规则时会提示）中放行你的公网 mTLS 端口（如 `8443/tcp`）。两层都要登记，并用不在白名单里的网络（如手机 4G/5G）实测。
 > - 若服务器同时运行重要业务，建议对 SSH `22` 端口配置固定源 IP 白名单。
 
 ---
@@ -85,6 +85,20 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
 ---
 
 ## 📝 更新日志
+
+### v1.4.1
+
+只改服务器配置脚本和插件面板；**已经部署好、隧道正常的服务器不需要重跑脚本**，以后换端口或新装服务器时用新脚本即可。
+
+**服务器脚本**
+- Nginx 配置文件名固定为 `dsh_cloud_tunnel.conf`，不再按端口命名：换端口重跑时自动清掉旧版本留下的 `dsh_<端口>.conf`（只认本脚本生成的），避免旧端口残留导致 reload 静默失败、Nginx 重启时整个起不来。
+- reload 之后确认公网端口确实由 nginx 监听、`error.log` 没有新增 `[emerg]`；失败时优先打印本次新增的 `error.log` 内容、撤销本次 Nginx 配置（放回原有配置）并退出 1，结尾横幅不再「假成功」。`nginx -t`、`sshd -t` 等任何一步中途失败，同样放回原有配置；nginx 原本没运行就不替你启动。
+- 回滚时如果放回的旧配置本来就没生效（它的端口被别的程序占着），会明确告警并给出删除命令——留着它下次重启 nginx 会起不来，但脚本不替你删生产机上的文件。
+- 检测主机防火墙的 input 链兜底 reject/drop（手写 nftables、iptables-nft）：没放行公网端口时提示，并在结尾按实际情况给出带成功标志的分步登记命令（nft insert / nft add / iptables），不自动改防火墙。已知局限：端口写在命名集合里会多提示一次，reject 写在 jump 过去的自定义链里会漏提示。
+
+**插件面板**
+- 「📜 配置脚本」每次展开都重新获取，保存配置后自动刷新，不再显示改端口之前的旧脚本。
+- 新增「仅保存」按钮：只保存配置、不改变隧道开关，给新服务器生成脚本时不用先去连一台还没配置好的服务器。
 
 ### v1.4.0
 

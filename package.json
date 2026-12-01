@@ -1,6 +1,6 @@
 {
   "name": "dsh-cloud-tunnel",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "通用云服务器 SSH 反向隧道 + mTLS 公网安全访问插件",
   "type": "module",
   "main": "index.js",
