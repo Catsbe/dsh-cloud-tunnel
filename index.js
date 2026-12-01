@@ -17,6 +17,7 @@ const DSH_HOME = process.env.DSH_HOME && process.env.DSH_HOME.trim()
   : join(homedir(), ".dsh");
 const CONFIG_FILE = join(DSH_HOME, "cloud-tunnel-config.json");
 const PID_FILE = join(DSH_HOME, "cloud-tunnel-ssh.pid");
+const KNOWN_HOSTS_FILE = join(DSH_HOME, "cloud-tunnel-known_hosts");
 const BRIDGE_COOKIE_NAME = "dsh-bridge-session";
 const BRIDGE_SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const DSH_COOKIE_TTL_MS = 24 * 3600 * 1000;
@@ -603,7 +604,7 @@ export function apply(ctx) {
         "-p", port,
         "-o", "LogLevel=DEBUG1",
         "-o", "StrictHostKeyChecking=accept-new",
-        "-o", `UserKnownHostsFile="${join(DSH_HOME, "cloud-tunnel-known_hosts")}"`,
+        "-o", `UserKnownHostsFile="${KNOWN_HOSTS_FILE}"`,
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
         "-o", "ExitOnForwardFailure=yes",
@@ -703,7 +704,7 @@ export function apply(ctx) {
             return;
           }
 
-          const failure = classifySshFailure(stderrBuf, code, remotePort);
+          const failure = classifySshFailure(stderrBuf, code, remotePort, KNOWN_HOSTS_FILE);
           lastError = lastError && sshStatus === "error" && !stderrBuf.trim() ? lastError : failure.message;
           sshStatus = "error";
           logger.info(`[dsh-cloud-tunnel] SSH tunnel exited with code ${code}: ${lastError}`);
@@ -993,7 +994,10 @@ export function apply(ctx) {
     return Boolean(bridgeServer && bridgeServer.listening);
   }
 
-  async function ensureBridge(targetDshPort, targetDshHost = "127.0.0.1", targetIsHttps = false) {
+  // selfCheckOnRecover: when the bridge goes from not listening to listening here (config save to a
+  // free port, manual reconnect), re-run the DSH login self-check. Startup passes false because it
+  // schedules its own deferred self-check.
+  async function ensureBridge(targetDshPort, targetDshHost = "127.0.0.1", targetIsHttps = false, { selfCheckOnRecover = true } = {}) {
     return enqueueBridgeOp(async () => {
       const localPort = Number(config.localPort) || 58000;
       clearBridgeRetryTimer();
@@ -1006,7 +1010,10 @@ export function apply(ctx) {
         bridgeError = null;
         return true;
       }
-      return await attemptBridge(targetDshPort, targetDshHost, targetIsHttps);
+      const wasActive = isBridgeActive();
+      const ok = await attemptBridge(targetDshPort, targetDshHost, targetIsHttps);
+      if (ok && !wasActive && selfCheckOnRecover && !isDisposing && onBridgeRecovered) onBridgeRecovered();
+      return ok;
     });
   }
 
@@ -1862,7 +1869,7 @@ export function apply(ctx) {
       }
     });
 
-    ensureBridge(dshPort, dshHost, dshIsHttps).then((bridgeOk) => {
+    ensureBridge(dshPort, dshHost, dshIsHttps, { selfCheckOnRecover: false }).then((bridgeOk) => {
       if (!isDisposing && bridgeOk) {
         // Bridge is up: verify the DSH login cookie format once, without blocking
         // startup. Defer briefly so DSH finishes its own initialization (and any

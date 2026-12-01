@@ -64,7 +64,7 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
 ## ☁️ 云服务器部署
 
 在全新 Linux 服务器上，点击插件面板中的 **「📜 配置脚本」** 按钮复制自动生成的初始化脚本并运行，即可完成：
-1. 自动识别包管理器并安装 Nginx 与 OpenSSL（支持 `apt-get` / `dnf` / `yum`，覆盖 Ubuntu / Debian / Alibaba Cloud Linux / RHEL 系）；要求 OpenSSH ≥ 7.8、OpenSSL ≥ 1.1.1，CentOS 7 / Ubuntu 18.04 / Alibaba Cloud Linux 2 会在开头直接报错退出；
+1. 自动识别包管理器并安装 Nginx 与 OpenSSL（支持 `apt-get` / `dnf` / `yum`，覆盖 Ubuntu / Debian / Alibaba Cloud Linux / RHEL 系）；要求 OpenSSH ≥ 7.8、OpenSSL ≥ 1.1.1，安装任何软件之前先检查 OpenSSH 和已装的 OpenSSL（没装的 OpenSSL 装完立即检查），CentOS 7 / Ubuntu 18.04 / Alibaba Cloud Linux 2 会在开头直接报错退出；
 2. 生成私有 CA（`/etc/nginx/dsh_mtls/ca.crt`）与手机端证书（`/etc/nginx/dsh_mtls/dsh-client.p12`，密码经 `P12_PASS` 环境变量传递、不出现在命令行参数中，未设置时自动随机生成并在脚本末尾输出）；
 3. 配置 Nginx mTLS 双向校验与 WebSocket 反向代理到 `127.0.0.1:<remotePort>`；`nginx -t` 写入后立即校验，**失败会自动删除刚写入的配置并退出**，不会把坏配置留在 `conf.d` 里导致下次 Nginx 起不来；
 4. 创建专用隧道账号 `dshtunnel`（`nologin`，不可交互登录），其 `authorized_keys` 只允许 `127.0.0.1:<remotePort>` 这一条远程转发并禁止本地转发；脚本优先内置面板所填私钥对应的 `.pub` 公钥，找不到时要求先设置环境变量 `TUNNEL_PUBKEY`（电脑上的 SSH 公钥内容）；
@@ -103,11 +103,11 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
 
 **稳定性**
 - 域名解析失败（开机 / 唤醒时网络未就绪）改为退避重试；网桥端口被占时按 2/4/8/16/30 秒重试；DSH 内部端口变化时网桥自动跟随；孤儿 ssh 清理超时放宽到 10 秒。
-- DSH 登录格式自检：启动时（以及网桥端口被占、靠重试才起来时）确认 DSH 认可插件签发的登录凭证，不兼容时面板显示红色提示，并会重新读取 DSH 密钥后重试；可手动调用 `POST /api/cloud-tunnel/self-check`。
+- DSH 登录格式自检：启动时（以及网桥端口被占后靠重试、改端口或手动重连才起来时）确认 DSH 认可插件签发的登录凭证，不兼容时面板显示红色提示，并会重新读取 DSH 密钥后重试；可手动调用 `POST /api/cloud-tunnel/self-check`。
 - 网桥的启动、重建、关闭改为串行执行，连续保存配置不会留下多余的监听端口。
 - 服务器脚本兼容 Ubuntu 22/24、Debian 12 自带的 Nginx（去掉 `http2 on;`），支持 apt-get / dnf / yum，Nginx 与 sshd 配置校验失败会自动回滚并退出。
-- 服务器脚本支持 RHEL 系（Rocky / Alma / RHEL / Alibaba Cloud Linux 3）：Nginx 设为开机自启，自动处理 SELinux（`httpd_can_network_connect`、非 443 端口的 `http_port_t` 标签）和 firewalld；OpenSSH 低于 7.8 或 OpenSSL 低于 1.1.1 时在开头直接报错退出；`UsePAM no` 的服务器上隧道账号也能用密钥登录。
-- SSH 主机密钥变化时，提示里写明要清理的是插件自己的 `~/.dsh/cloud-tunnel-known_hosts`。
+- 服务器脚本支持 RHEL 系（Rocky / Alma / RHEL / Alibaba Cloud Linux 3）：Nginx 设为开机自启，自动处理 SELinux（`httpd_can_network_connect`、非 443 端口的 `http_port_t` 标签）和 firewalld；OpenSSH 低于 7.8 或 OpenSSL 低于 1.1.1 时在安装任何软件之前直接报错退出；`UsePAM no` 的服务器上隧道账号也能用密钥登录。
+- SSH 主机密钥变化时，提示里写明要清理的是插件自己的 `cloud-tunnel-known_hosts`（按实际 DSH_HOME 给出完整路径）。
 
 **日志**
 - 新增落盘日志 `~/.dsh/logs/dsh-cloud-tunnel.log`（1MB 轮转、保留 3 份、本地时间带时区）：启动版本、网桥与 SSH 状态、自检结果、登录审计（经隧道的请求记录手机真实 IP）；Token、Cookie、密钥自动打码。
