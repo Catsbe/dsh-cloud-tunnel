@@ -21,7 +21,7 @@ test("request with wrong token is rejected with 401", async () => {
   assert.equal(r.status, 401);
 });
 
-test("request with valid token is proxied: token header stripped, DSH cookie injected, session cookie issued", async () => {
+test("request with valid token is proxied: token header stripped, DSH credential attached, session cookie issued", async () => {
   const r = await bridgeRequest(h.localPort, {
     path: "/some/page?x=1",
     headers: { "X-DSH-Bridge-Token": h.token, Cookie: "dsh-auth-forged=evil; keep=1" }
@@ -31,7 +31,7 @@ test("request with valid token is proxied: token header stripped, DSH cookie inj
   assert.equal(r.json.url, "/some/page?x=1");
   assert.equal(r.json.headers["x-dsh-bridge-token"], undefined, "bridge token must not reach DSH");
   const cookie = r.json.headers.cookie || "";
-  assert.match(cookie, /dsh-auth-[A-Za-z0-9_-]+=v1\./, "a minted DSH auth cookie must be injected");
+  assert.match(cookie, /(^|; )dsh-cloud-tunnel-session=[A-Za-z0-9_-]{43}$/, "the internal DSH credential must be attached");
   assert.doesNotMatch(cookie, /dsh-auth-forged/, "client-supplied dsh-auth-* cookies must be stripped");
   assert.match(cookie, /keep=1/);
   const setCookie = [].concat(r.headers["set-cookie"] || []).join("\n");
@@ -78,7 +78,7 @@ test("websocket upgrade with token is proxied and echoes", async () => {
   assert.equal(h.upstream.upgrades.length, before + 1);
   const up = h.upstream.upgrades.at(-1);
   assert.equal(up.headers["x-dsh-bridge-token"], undefined);
-  assert.match(up.headers.cookie || "", /dsh-auth-/);
+  assert.match(up.headers.cookie || "", /^dsh-cloud-tunnel-session=[A-Za-z0-9_-]{43}$/);
   const echoed = await new Promise((resolve) => {
     socket.once("data", (d) => resolve(d.toString()));
     socket.write("ping-123");

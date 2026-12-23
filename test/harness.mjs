@@ -1,12 +1,16 @@
 // Test harness: loads the plugin against a fake DSH host, without installing it into DSH.
 //
-// - A temp DSH_HOME holds a fake `.credentials.yaml` (browser-session secret) and the plugin config.
+// - A temp DSH_HOME holds the plugin config.
 // - A fake "DSH webServer" plays both roles of the real one: it serves the routes the plugin registers
 //   (e.g. /api/cloud-tunnel/status) and answers everything else like the DSH WebUI (JSON echo), and it
 //   accepts raw Upgrade requests (echo socket).
-// - `connection.admit(req)` mimics DSH: loopback Host required, then either a valid `dsh-auth-*` cookie
-//   (HMAC with the browser-session secret, same format the plugin mints) or the test-only header
-//   `x-harness-admin: owner` → `{ peer }`; otherwise `{ rejection: 401 }` (403 for a foreign Host).
+// - `connection` mimics DSH 0.3: a context can only reach a service it declared in inject(), and
+//   `connection.admit()` also needs `connection.authentication`. Undeclared access throws the same
+//   "cannot get property ... without inject" error as the real host.
+// - `connection.admit(req)` requires a loopback Host, then asks the authentication providers registered by
+//   the plugin; the test-only header `x-harness-admin: owner` stands in for the desktop window's own login.
+//   Anything else gets `{ rejection: 401 }` (403 for a foreign Host).
+// - This is still a fake: `npm run check:dsh` runs the plugin inside the DSH installed on this computer.
 // - The SSH tunnel is never started: config.enabled is false and serverHost is empty unless a test overrides it.
 //
 // DSH_HOME is read when index.js is first imported, so each test file must call startPlugin() once
@@ -17,21 +21,11 @@ import { connect as netConnect, createServer as createNetServer } from "node:net
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir, networkInterfaces } from "node:os";
 import { join, dirname } from "node:path";
-import { randomBytes, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const TEST_TOKEN = "test-bridge-token-0123456789abcdefghijklmnop";
-
-function b64url(buf) {
-  return Buffer.from(buf).toString("base64").replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
-}
-
-function b64urlDecode(str) {
-  const b64 = String(str || "").replaceAll("-", "+").replaceAll("_", "/");
-  return Buffer.from(b64 + "=".repeat((4 - (b64.length % 4)) % 4), "base64");
-}
 
 export function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -51,15 +45,6 @@ export function firstNonLoopbackIpv4() {
     }
   }
   return null;
-}
-
-function parseCookieHeader(header) {
-  const map = new Map();
-  for (const part of String(header || "").split(";")) {
-    const i = part.indexOf("=");
-    if (i > 0) map.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
-  }
-  return map;
 }
 
 function startFakeDshWebServer(id, routes) {
@@ -108,15 +93,6 @@ async function closeServer(srv) {
 export async function startPlugin(opts = {}) {
   const dshHome = mkdtempSync(join(tmpdir(), "dsh-ct-test-"));
   process.env.DSH_HOME = dshHome;
-  const credPath = join(dshHome, ".credentials.yaml");
-
-  let dshSecret = randomBytes(32);
-  const writeSecretFile = () => writeFileSync(
-    credPath,
-    `client-connection/browser-session:\n  secret: "${b64url(dshSecret)}"\n`,
-    "utf8"
-  );
-  writeSecretFile();
 
   const localPort = await getFreePort();
   const initialConfig = {
@@ -143,36 +119,51 @@ export async function startPlugin(opts = {}) {
   let webDisposers = [];
   let injectCb = null;
 
-  function hasValidDshCookie(req) {
-    const authority = `127.0.0.1:${upstream.port}`;
-    const name = "dsh-auth-" + b64url(createHash("sha256").update(authority).digest());
-    const val = parseCookieHeader(req.headers.cookie).get(name);
-    if (!val) return false;
-    const parts = val.split(".");
-    if (parts.length !== 3 || parts[0] !== "v1") return false;
-    const expected = createHmac("sha256", dshSecret).update(parts[1]).digest();
-    const got = b64urlDecode(parts[2]);
-    if (got.length !== expected.length || !timingSafeEqual(got, expected)) return false;
-    try {
-      const payload = JSON.parse(b64urlDecode(parts[1]).toString("utf8"));
-      return payload.version === 1 && payload.authority === authority && Date.now() < payload.expiresAt;
-    } catch {
-      return false;
-    }
-  }
+  // Authentication providers the plugin registered, in DSH's order.
+  const providers = [];
+  let authenticationBroken = null; // non-null → providers are ignored and admit() rejects with this status
 
   const defaultAdmit = (req) => {
     const host = String(req.headers.host || "").toLowerCase();
     if (!/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)) return { rejection: 403 };
     if (req.headers["x-harness-admin"] === "owner") return { peer: { principal: "owner" } };
-    if (hasValidDshCookie(req)) return { peer: { principal: "owner" } };
+    if (authenticationBroken !== null) return { rejection: authenticationBroken };
+    for (const provider of [...providers]) {
+      const peer = provider.authenticate(req);
+      if (peer && !peer.signal.aborted) return { peer };
+    }
     return { rejection: 401 };
   };
   let admitImpl = defaultAdmit;
-  const realConnection = { admit: (req) => admitImpl(req) };
   let connectionOverride; // undefined → real; null → service missing; object → custom
 
-  const makeWebCtx = (port) => ({
+  const undeclared = (name) => new Error(`cannot get property "${name}" without inject`);
+  const makeConnection = (deps, own) => ({
+    admit(req) {
+      if (!deps.includes("connection.authentication")) throw undeclared("connection.authentication");
+      return admitImpl(req);
+    },
+    createPeer(options) {
+      const lifetime = new AbortController();
+      own(() => lifetime.abort());
+      return { ...options, signal: lifetime.signal };
+    },
+    get authentication() {
+      if (!deps.includes("connection.authentication")) throw undeclared("connection.authentication");
+      return {
+        register(provider) {
+          providers.push(provider);
+          own(() => { providers.splice(providers.indexOf(provider), 1); });
+        }
+      };
+    }
+  });
+
+  const makeWebCtx = (port, deps) => ({
+    get connection() {
+      if (!deps.includes("connection")) throw undeclared("connection");
+      return makeConnection(deps, (dispose) => webDisposers.push(dispose));
+    },
     webServer: {
       port,
       host: "127.0.0.1",
@@ -189,11 +180,14 @@ export async function startPlugin(opts = {}) {
     get(name) {
       if (name !== "connection") return undefined;
       if (connectionOverride === null) return undefined;
-      return connectionOverride || realConnection;
+      return connectionOverride || makeConnection(deps, (dispose) => webDisposers.push(dispose));
     }
   });
   const ctx = {
-    inject(_deps, cb) { injectCb = cb; cb(makeWebCtx(upstream.port)); },
+    inject(deps, cb) {
+      injectCb = () => cb(makeWebCtx(upstream.port, deps));
+      injectCb();
+    },
     effect(fn) { const d = fn(); if (typeof d === "function") disposers.push(d); }
   };
 
@@ -217,11 +211,10 @@ export async function startPlugin(opts = {}) {
     resetAdmit() { admitImpl = defaultAdmit; },
     /** null → DSH has no connection service; object → custom service; undefined → default. */
     setConnection(obj) { connectionOverride = obj; },
-    /** Simulate DSH rotating its browser-session secret; writeFile=false keeps the old value on disk. */
-    rotateDshSecret({ writeFile = true } = {}) {
-      dshSecret = randomBytes(32);
-      if (writeFile) writeSecretFile();
-    },
+    /** Authentication providers currently registered with the fake DSH. */
+    providers,
+    /** Simulate a DSH upgrade that stops honouring the plugin's provider; null restores it. */
+    breakAuthentication(status) { authenticationBroken = status; },
     configPath: join(dshHome, "cloud-tunnel-config.json"),
     readConfigFile() { return JSON.parse(readFileSync(join(dshHome, "cloud-tunnel-config.json"), "utf8")); },
     /** GET an admin route on the fake DSH webServer, authenticated as the owner unless headers override it. */
@@ -260,7 +253,7 @@ export async function startPlugin(opts = {}) {
       for (const u of old.upgrades) { try { u.socket.destroy(); } catch {} }
       await closeServer(old.srv);
       upstream = await startFakeDshWebServer(newId, routes);
-      injectCb(makeWebCtx(upstream.port));
+      injectCb();
     },
     async dispose() {
       for (const d of webDisposers.reverse()) { try { await d(); } catch {} }

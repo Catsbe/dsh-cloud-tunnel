@@ -133,14 +133,13 @@ test("token rotation is logged and the new token is not", async () => {
   h.token = r.body.bridgeToken;
 });
 
-test("no cookie values or DSH secret reach the log", async () => {
-  await bridgeRequest(h.localPort, { path: "/cookie-check", headers: { "X-DSH-Bridge-Token": h.token } });
+test("no cookie values or DSH credential reach the log", async () => {
+  const echoed = await bridgeRequest(h.localPort, { path: "/cookie-check", headers: { "X-DSH-Bridge-Token": h.token } });
   await sleep(100);
   const text = readLog();
-  assert.ok(!/dsh-auth-[A-Za-z0-9_-]+=v1\.[A-Za-z0-9_-]{10,}/.test(text), "minted DSH cookies must not be logged");
   assert.ok(!/dsh-bridge-session=v1\.[A-Za-z0-9_-]{10,}/.test(text), "bridge session cookies must not be logged");
-  const cred = readFileSync(join(h.dshHome, ".credentials.yaml"), "utf8").match(/secret:\s*"([^"]+)"/)[1];
-  assert.ok(!text.includes(cred), "DSH signing secret must not be logged");
+  const cred = echoed.json.headers.cookie.match(/dsh-cloud-tunnel-session=([A-Za-z0-9_-]{43})/)[1];
+  assert.ok(!text.includes(cred), "internal DSH credential must not be logged");
 });
 
 test("index.js routes its output through the logger", () => {

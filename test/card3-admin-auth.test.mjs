@@ -101,28 +101,31 @@ async function waitForDshAuthState(predicate, timeoutMs = 5000) {
   return last && last.body && last.body.dshAuth;
 }
 
-test("self-check reports ok when DSH accepts the minted cookie", async () => {
+test("self-check reports ok when DSH accepts the plugin credential", async () => {
   const s = await waitForDshAuthState((st) => st === "ok");
   assert.ok(s, "status must contain dshAuth");
   assert.equal(s.state, "ok");
   assert.equal(typeof s.checkedAt, "number");
 });
 
-test("self-check reports incompatible when DSH no longer accepts the cookie, and recovers after the secret file is updated", async () => {
-  h.rotateDshSecret({ writeFile: false }); // DSH changed its key but the file still has the old one
-  const r1 = await h.adminPost("/api/cloud-tunnel/self-check", {});
-  assert.equal(r1.status, 200);
-  assert.equal(r1.body.state, "incompatible");
-  assert.ok(typeof r1.body.message === "string" && r1.body.message.length > 0);
-  const st = await h.adminGet("/api/cloud-tunnel/status");
-  assert.equal(st.body.dshAuth.state, "incompatible");
+test("self-check reports incompatible when DSH stops accepting the credential, and recovers", async () => {
+  // 503 is what DSH 0.3 answered while the plugin was broken; it used to be reported as "unknown".
+  for (const status of [401, 403, 503]) {
+    h.breakAuthentication(status);
+    const r1 = await h.adminPost("/api/cloud-tunnel/self-check", {});
+    assert.equal(r1.status, 200);
+    assert.equal(r1.body.state, "incompatible", `credential answered with ${status}`);
+    assert.match(r1.body.message, new RegExp(String(status)));
+    const st = await h.adminGet("/api/cloud-tunnel/status");
+    assert.equal(st.body.dshAuth.state, "incompatible");
+  }
 
-  h.rotateDshSecret({ writeFile: true }); // new secret on disk: plugin must reload it instead of caching forever
+  h.breakAuthentication(null);
   const r2 = await h.adminPost("/api/cloud-tunnel/self-check", {});
   assert.equal(r2.status, 200);
   assert.equal(r2.body.state, "ok");
   const proxied = await bridgeRequest(h.localPort, { path: "/api/cloud-tunnel/status", headers: { "X-DSH-Bridge-Token": h.token } });
-  assert.equal(proxied.status, 200, "requests through the bridge must authenticate with the reloaded secret");
+  assert.equal(proxied.status, 200, "requests through the bridge must be admitted by DSH");
 });
 
 // ---------- 3. Password login removed ----------

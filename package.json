@@ -1,11 +1,15 @@
 {
   "name": "dsh-cloud-tunnel",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "通用云服务器 SSH 反向隧道 + mTLS 公网安全访问插件",
   "type": "module",
   "main": "index.js",
+  "engines": {
+    "dsh": ">=0.3.0-rc.1"
+  },
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test test/",
+    "check:dsh": "node scripts/check-dsh.mjs"
   },
   "exports": {
     ".": "./index.js",

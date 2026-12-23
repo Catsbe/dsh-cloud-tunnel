@@ -10,7 +10,10 @@ import { createLogger } from "./lib/logger.js";
 import { buildServerScript } from "./lib/server-script.js";
 
 export const name = "dsh-cloud-tunnel";
-export const inject = ["webServer"];
+// DSH 把登录校验拆成了独立服务 connection.authentication：没声明它的上下文一调用
+// connection.admit() 就会抛 "cannot get property ... without inject"，三个服务必须一起声明。
+const DSH_SERVICES = ["webServer", "connection", "connection.authentication"];
+export const inject = DSH_SERVICES;
 
 const DSH_HOME = process.env.DSH_HOME && process.env.DSH_HOME.trim()
   ? process.env.DSH_HOME.trim()
@@ -20,24 +23,26 @@ const PID_FILE = join(DSH_HOME, "cloud-tunnel-ssh.pid");
 const KNOWN_HOSTS_FILE = join(DSH_HOME, "cloud-tunnel-known_hosts");
 const BRIDGE_COOKIE_NAME = "dsh-bridge-session";
 const BRIDGE_SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
-const DSH_COOKIE_TTL_MS = 24 * 3600 * 1000;
 const BRIDGE_RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
+
+// 插件访问 DSH 用的内部凭据：每次启动随机生成，只在内存里，不落盘、不进日志、不发给手机。
+// 网桥鉴权通过后把它附在转给 DSH 的请求上，由插件注册到 DSH 的校验器（见 apply()）认出来。
+const DSH_CREDENTIAL_COOKIE = "dsh-cloud-tunnel-session";
+const dshCredential = encodeBase64Url(randomBytes(32));
+const dshCredentialCookie = `${DSH_CREDENTIAL_COOKIE}=${dshCredential}`;
 
 // Card T4: rotating on-disk log. Created at module level with the same parameters
 // the apply() logger uses, so module-top-level helpers can log too; apply() shares
-// this instance. getSecrets reads the live config/secret so rotated tokens and
-// reloaded DSH keys are always redacted.
+// this instance. getSecrets reads the live config so rotated tokens are always redacted.
 let activeConfig = null;
-let cachedSecret = null;
 const logger = createLogger({
   dir: join(DSH_HOME, "logs"),
   echo: true,
   getSecrets: () => {
-    const secrets = [];
+    const secrets = [dshCredential];
     if (activeConfig && typeof activeConfig.bridgeToken === "string" && activeConfig.bridgeToken) {
       secrets.push(activeConfig.bridgeToken);
     }
-    if (cachedSecret) secrets.push(encodeBase64Url(cachedSecret));
     return secrets;
   }
 });
@@ -135,27 +140,6 @@ function saveConfig(cfg) {
   }
 }
 
-// Read DSH signing secret from .credentials.yaml
-function loadDshSecret() {
-  try {
-    const credPath = join(DSH_HOME, ".credentials.yaml");
-    if (!existsSync(credPath)) return null;
-    const yaml = readFileSync(credPath, "utf8");
-    const scopedMatch = yaml.match(/(?:browser-session|client-connection\/browser-session)[\s\S]{0,400}?secret:\s*["']?([A-Za-z0-9_-]{20,})["']?/);
-    const match = scopedMatch || yaml.match(/secret:\s*["']?([A-Za-z0-9_-]{20,})["']?/);
-    if (!match) return null;
-    const value = match[1];
-    const padding = "=".repeat((4 - value.length % 4) % 4);
-    const buf = Buffer.from(value.replaceAll("-", "+").replaceAll("_", "/") + padding, "base64");
-    return buf.byteLength === 32 ? buf : null;
-  } catch (e) {
-    logger.error(`[dsh-cloud-tunnel] Failed to load DSH secret: ${e.message}`);
-    return null;
-  }
-}
-
-cachedSecret = loadDshSecret();
-
 function resolveDshAuthorityHost(rawHost) {
   const h = typeof rawHost === "string" ? rawHost.trim() : "";
   if (!h || h === "0.0.0.0" || h === "::") return "127.0.0.1";
@@ -171,24 +155,16 @@ function resolveDshConnectHost(rawHost) {
   return h;
 }
 
-function mintDshCookie(port, targetHost = "127.0.0.1", isHttps = false) {
-  if (!cachedSecret) cachedSecret = loadDshSecret();
-  if (!cachedSecret) return null;
-
-  const authHost = resolveDshAuthorityHost(targetHost);
-  const authority = isHttps ? `https://${authHost}:${port}` : `${authHost}:${port}`;
-  const COOKIE_PREFIX = "dsh-auth-";
-  const cName = COOKIE_PREFIX + encodeBase64Url(createHash("sha256").update(authority).digest());
-
-  const now = Date.now();
-  const issuedAt = now - 1000;
-  const expiresAt = issuedAt + DSH_COOKIE_TTL_MS;
-  const payload = { version: 1, authority, issuedAt, expiresAt };
-  const body = encodeBase64Url(Buffer.from(JSON.stringify(payload), "utf8"));
-  const sig = createHmac("sha256", cachedSecret).update(body).digest();
-  const cookieVal = `v1.${body}.${encodeBase64Url(sig)}`;
-
-  return { name: cName, value: cookieVal, header: `${cName}=${cookieVal}` };
+// 只认恰好一个、且完全匹配的内部凭据；其余情况一律不认，留给 DSH 的其他登录方式判断。
+function carriesDshCredential(headers) {
+  const raw = headers instanceof Headers ? headers.get("cookie") : headers.cookie;
+  if (typeof raw !== "string") return false;
+  const values = [];
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx > 0 && part.slice(0, idx).trim() === DSH_CREDENTIAL_COOKIE) values.push(part.slice(idx + 1).trim());
+  }
+  return values.length === 1 && constantTimeEqualStr(values[0], dshCredential);
 }
 
 function parseCookies(cookieHeader) {
@@ -212,7 +188,7 @@ function stripBridgeAndDshCookies(cookieHeader) {
     if (!trimmed) continue;
     const idx = trimmed.indexOf("=");
     const k = (idx > 0 ? trimmed.slice(0, idx) : trimmed).trim().toLowerCase();
-    if (k === BRIDGE_COOKIE_NAME || k.startsWith("dsh-auth-")) {
+    if (k === BRIDGE_COOKIE_NAME || k === DSH_CREDENTIAL_COOKIE || k.startsWith("dsh-auth-")) {
       continue;
     }
     kept.push(trimmed);
@@ -1204,16 +1180,9 @@ export function apply(ctx) {
         clientReqHeaders["sec-fetch-site"] = "same-origin";
       }
 
-      // Inject DSH auth cookie only after bridge authentication succeeds
-      const cookieInfo = mintDshCookie(targetDshPort, authorityHost, targetIsHttps);
+      // Attach the internal DSH credential only after bridge authentication succeeds
       const sanitizedCookie = stripBridgeAndDshCookies(clientReqHeaders.cookie || "");
-      if (cookieInfo) {
-        clientReqHeaders.cookie = sanitizedCookie ? `${sanitizedCookie}; ${cookieInfo.header}` : cookieInfo.header;
-      } else if (sanitizedCookie) {
-        clientReqHeaders.cookie = sanitizedCookie;
-      } else {
-        delete clientReqHeaders.cookie;
-      }
+      clientReqHeaders.cookie = sanitizedCookie ? `${sanitizedCookie}; ${dshCredentialCookie}` : dshCredentialCookie;
 
       const proxyReq = httpRequest({
         hostname: connectHost,
@@ -1293,12 +1262,12 @@ export function apply(ctx) {
       if (auth.via === "token") {
         logger.info(`[dsh-cloud-tunnel] Bridge token login ok (WebSocket): client=${getClientIp(req)} path=${(req.url || "/").split("?")[0]}`);
       }
-      const cookieInfo = mintDshCookie(targetDshPort, authorityHost, targetIsHttps);
       const localOrigin = `${scheme}://${authorityHost}:${targetDshPort}`;
 
       const proxySocket = netConnect(targetDshPort, connectHost, () => {
         proxySocket.write(`${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`);
-        let cookieWritten = false;
+        // 客户端可能分几行发 Cookie：合并成一行，凭据只附一份（重复的凭据 DSH 不认）。
+        const cookies = [];
         for (let i = 0; i < req.rawHeaders.length; i += 2) {
           const key = req.rawHeaders[i];
           const val = req.rawHeaders[i + 1];
@@ -1321,21 +1290,13 @@ export function apply(ctx) {
           } else if (lk === "sec-fetch-site") {
             proxySocket.write(`Sec-Fetch-Site: same-origin\r\n`);
           } else if (lk === "cookie") {
-            cookieWritten = true;
             const cleaned = stripBridgeAndDshCookies(val);
-            if (cookieInfo) {
-              const combined = cleaned ? `${cleaned}; ${cookieInfo.header}` : cookieInfo.header;
-              proxySocket.write(`Cookie: ${combined}\r\n`);
-            } else if (cleaned) {
-              proxySocket.write(`Cookie: ${cleaned}\r\n`);
-            }
+            if (cleaned) cookies.push(cleaned);
           } else {
             proxySocket.write(`${key}: ${val}\r\n`);
           }
         }
-        if (!cookieWritten && cookieInfo) {
-          proxySocket.write(`Cookie: ${cookieInfo.header}\r\n`);
-        }
+        proxySocket.write(`Cookie: ${[...cookies, dshCredentialCookie].join("; ")}\r\n`);
         proxySocket.write("\r\n");
         if (head && head.length > 0) {
           proxySocket.write(head);
@@ -1394,7 +1355,14 @@ export function apply(ctx) {
   }
 
   // Register API routes into DSH internal Web Server
-  ctx.inject(["webServer"], (webCtx) => {
+  ctx.inject(DSH_SERVICES, (webCtx) => {
+    // 走 DSH 的正式扩展点登录：注册自己的校验器，认出内部凭据就给 owner 身份。
+    // 身份和校验器都归 webCtx 所有，插件停用或 webServer 重启时由 DSH 自动撤回。
+    const dshPeer = webCtx.connection.createPeer({ principal: { kind: "owner" } });
+    webCtx.connection.authentication.register({
+      authenticate: (request) => (carriesDshCredential(request.headers) ? dshPeer : undefined)
+    });
+
     const dshPort = webCtx.webServer.port;
     const dshHost = webCtx.webServer.host || "127.0.0.1";
     const dshIsHttps = webCtx.webServer.protocol === "https:";
@@ -1413,6 +1381,14 @@ export function apply(ctx) {
         try { dispose(); } catch {}
       }
     }, "dsh-cloud-tunnel: routes");
+
+    // 鉴权服务出问题时把原因写进日志。面板每 2 秒轮询一次，同一个原因只记一条。
+    let lastAdmitFailure = null;
+    function logAdmitFailure(reason) {
+      if (reason === lastAdmitFailure) return;
+      lastAdmitFailure = reason;
+      logger.error(`[dsh-cloud-tunnel] DSH 鉴权服务不可用，管理接口已拒绝请求: ${reason}`);
+    }
 
     // Fail closed: the Host / Origin / Sec-Fetch-Site checks always run, and the
     // request is only admitted when DSH's connection.admit() explicitly accepts it.
@@ -1445,13 +1421,14 @@ export function apply(ctx) {
         }
       }
 
-      const unavailable = () => {
+      const unavailable = (reason) => {
+        logAdmitFailure(reason);
         sendJson(res, 503, { error: "DSH 鉴权服务不可用，已拒绝请求" });
         return false;
       };
       const connection = webCtx.get("connection");
       if (!connection || typeof connection.admit !== "function") {
-        return unavailable();
+        return unavailable("找不到 connection.admit()");
       }
       let admission;
       try {
@@ -1459,8 +1436,8 @@ export function apply(ctx) {
         if (admission && typeof admission.then === "function") {
           admission = await admission;
         }
-      } catch {
-        return unavailable();
+      } catch (err) {
+        return unavailable((err && err.message) || String(err));
       }
       if (admission && typeof admission === "object") {
         if (admission.peer) return true;
@@ -1471,7 +1448,7 @@ export function apply(ctx) {
         }
       }
       // undefined, empty object, or any structure we do not understand: refuse.
-      return unavailable();
+      return unavailable("connection.admit() 返回了无法识别的结果");
     }
 
     function sendJson(res, statusCode, payload) {
@@ -1513,11 +1490,11 @@ export function apply(ctx) {
       });
     }
 
-    // ---- DSH login-format self-check -------------------------------------
+    // ---- DSH login self-check --------------------------------------------
     // Probe our own status route on the DSH internal webServer twice: once
-    // without a cookie (must be refused) and once with a minted DSH cookie
-    // (must be accepted). This detects DSH upgrades that change the cookie
-    // format or rotate the signing secret.
+    // without a cookie (must be refused) and once with the internal credential
+    // (must be accepted). This detects DSH upgrades that change the
+    // authentication services the plugin relies on.
     let dshAuthCheck = null;
     let selfCheckTail = Promise.resolve();
 
@@ -1555,36 +1532,16 @@ export function apply(ctx) {
         }
         return dshAuthCheck;
       };
-      const authorityHost = resolveDshAuthorityHost(dshHost);
       try {
-        const cookie = mintDshCookie(dshPort, authorityHost, dshIsHttps);
-        if (!cookie) {
-          return finish("incompatible", "未找到 DSH 浏览器会话签名密钥");
-        }
         const statusA = await probeDshAuthStatus(null);
-        let statusB = await probeDshAuthStatus(cookie.header);
-        if ((statusA === 401 || statusA === 403) && statusB === 200) {
-          return finish("ok", "DSH 登录凭证格式正常");
-        }
-        if (statusB === 401 || statusB === 403) {
-          // The secret may have been rotated on disk: reload it and retry once.
-          cachedSecret = loadDshSecret();
-          const retryCookie = mintDshCookie(dshPort, authorityHost, dshIsHttps);
-          if (!retryCookie) {
-            return finish("incompatible", "未找到 DSH 浏览器会话签名密钥");
-          }
-          statusB = await probeDshAuthStatus(retryCookie.header);
-          if (statusB === 401 || statusB === 403) {
-            return finish("incompatible", "DSH 登录凭证格式不兼容（可能是 DSH 升级导致），手机端将无法登录 DSH");
-          }
-          if ((statusA === 401 || statusA === 403) && statusB === 200) {
-            return finish("ok", "DSH 登录凭证格式正常");
-          }
-        }
+        const statusB = await probeDshAuthStatus(dshCredentialCookie);
         if (statusA === 200) {
-          return finish("unknown", "DSH 未对该接口强制鉴权，无法确认凭证格式");
+          return finish("unknown", "DSH 未对该接口强制鉴权，无法确认登录凭据是否有效");
         }
-        return finish("unknown", `自检请求返回非预期状态码（无凭证: ${statusA}，带凭证: ${statusB}）`);
+        if (statusB === 200) {
+          return finish("ok", "DSH 认可插件的登录凭据");
+        }
+        return finish("incompatible", `DSH 不认可插件的登录凭据（不带凭据: ${statusA}，带凭据: ${statusB}），手机端将无法使用，可能是 DSH 升级导致`);
       } catch (err) {
         return finish("unknown", `自检请求失败: ${(err && err.message) || String(err)}`);
       }
@@ -1871,7 +1828,7 @@ export function apply(ctx) {
 
     ensureBridge(dshPort, dshHost, dshIsHttps, { selfCheckOnRecover: false }).then((bridgeOk) => {
       if (!isDisposing && bridgeOk) {
-        // Bridge is up: verify the DSH login cookie format once, without blocking
+        // Bridge is up: verify that DSH accepts our credential once, without blocking
         // startup. Defer briefly so DSH finishes its own initialization (and any
         // transient startup auth state) before we probe it.
         selfCheckTimer = setTimeout(() => {

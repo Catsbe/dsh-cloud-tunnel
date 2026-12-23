@@ -18,7 +18,7 @@
 3. **零信任双层鉴权**：
    - **公网侧**：Nginx mTLS 双向证书校验，仅允许持有对应 `.p12` 客户端证书的设备完成 TLS 握手；
    - **网桥侧**：固定仅监听 `127.0.0.1`（外部不可见）；所有 HTTP / WebSocket 请求都必须通过强随机 `Bridge Token`（及 `HttpOnly; SameSite=Lax` 会话 Cookie）鉴权，并严格校验 `Host`、`Origin`、`Sec-Fetch-Site`，禁用通配 CORS 与 Private Network Access。
-4. **动态端口透明桥接**：自动追踪 DSH 每次启动绑定的随机本地端口，桥接到本地网桥端口（默认 `58000`），仅在网桥鉴权与同源校验全部通过后才注入 DSH 会话签名 Cookie。
+4. **动态端口透明桥接**：自动追踪 DSH 每次启动绑定的随机本地端口，桥接到本地网桥端口（默认 `58000`），仅在网桥鉴权与同源校验全部通过后，才附上插件自己的内部凭据（每次启动随机生成、只在内存里），由插件注册到 DSH 的登录校验器放行。
 5. **统一云端隧道**：手机统一经 `https://<域名>:<公网端口>` 走云服务器 mTLS 隧道访问（Wi-Fi 与 4G/5G 均如此），断线重连后保留当前 WebUI 路径；本地网桥只监听 `127.0.0.1`，不对局域网开放。
 6. **无感生命周期守护**：随 DSH 启动/关闭自动拉起或清理 SSH 隧道进程，断网唤醒后自动重连。
 
@@ -28,17 +28,33 @@
 
 ### 1. 安装插件到 DSH
 
+需要 **DSH 0.3.0-rc.1 或更新版本**；更旧的 DSH 请用插件 v1.4.1（提交 `ff57245`）。
+
+> ⚠️ **以前用本地链接装过本插件的，先摘掉链接，再从 GitHub 安装。** 否则 pnpm 会顺着链接，把它指向的整个本地目录（包括 `.git`）清空；先在 DSH 里移除插件也没用，链接还会留着。摘链接（只删链接本身，不动里面的文件）：
+>
+> ```bat
+> cmd /c rmdir "%USERPROFILE%\.dsh\profiles\desktop\node_modules\dsh-cloud-tunnel"
+> ```
+>
+> 如果提示「目录不是空的」，说明那里是正常安装的目录、不是链接，不用处理。
+
 **方式 A：从 GitHub 直接安装（推荐）**
 
-在命令行运行（或在 DSH 设置 → 插件管理中从 GitHub 安装）：
+在命令行运行（或在 DSH 的「插件」页从 GitHub 安装）：
 
 ```sh
-dsh plugin add github:Catsbe/dsh-cloud-tunnel
+dsh plugin --profile desktop add github:Catsbe/dsh-cloud-tunnel
 ```
+
+DSH 开着也能装，几秒后自动生效，不用重启。
 
 **方式 B：本地开发调试安装**
 
-将仓库根目录下的插件文件复制（或软链接）到 DSH 插件目录（如 `~/.dsh/custom-plugins/dsh-cloud-tunnel`），并在当前 profile 中启用 `dsh-cloud-tunnel`。
+用 `link:` 直接链接到本地仓库，改完代码不用重装：
+
+```sh
+dsh plugin --profile desktop add link:C:/path/to/dsh-cloud-tunnel
+```
 
 ### 2. 配置文件示例
 插件运行后会在 `~/.dsh/cloud-tunnel-config.json` 生成配置（也可以直接在 DSH 左下角「云服务器远程穿透」弹窗中可视化填写）：
@@ -85,6 +101,19 @@ dsh plugin add github:Catsbe/dsh-cloud-tunnel
 ---
 
 ## 📝 更新日志
+
+### v1.5.0
+
+**适配 DSH 0.3（不再支持更旧的 DSH）**
+- 修复升级到 DSH 0.3 后插件不能用：面板显示「状态未知 / 无法获取隧道实时状态」，所有按钮都报 503。原因是新版 DSH 把登录校验拆成了独立服务，插件没有声明要用它。
+- 登录 DSH 改走官方扩展点：插件注册自己的登录校验器，用每次启动随机生成、只在内存里的内部凭据，不再读取 DSH 的 `.credentials.yaml`、也不再自己签发 DSH 登录 Cookie。旧做法在新版里还会让手机每发一个请求，就往这个文件里多写一条登录记录。
+- 云服务器和手机 App 都不用动：不用重跑配置脚本，不用重新扫码或重装 App。
+
+**排错**
+- 登录自检更严格：DSH 只要不认可插件的凭据（包括返回 503）就在日志里告警，不再记成「未知」；DSH 鉴权服务出错时，日志写明具体原因。
+
+**开发**
+- 新增 `npm run check:dsh`：在本机安装的 DSH 里实跑一遍插件（临时配置，不影响正在用的 DSH，也不连云服务器）。DSH 升级后先跑它，就知道插件还能不能用。
 
 ### v1.4.1
 
