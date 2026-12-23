@@ -36,12 +36,12 @@
 > 2. 查插件目录是不是链接。命令里是默认位置，设过环境变量 `DSH_HOME` 或用别的配置档的，换成你的实际路径：
 >
 >    ```bat
->    cmd /c dir /AL "%USERPROFILE%\.dsh\profiles\desktop\node_modules" | findstr dsh-cloud-tunnel
+>    cmd /c dir /AL "%USERPROFILE%\.dsh\profiles\desktop\node_modules" | findstr /I dsh-cloud-tunnel
 >    ```
 >
 >    - 显示一行带 `<JUNCTION>` 或 `<SYMLINKD>` 的：是链接，继续第 3 步。
 >    - 没有这一行，或提示「找不到文件」（File Not Found）：不是链接，可以直接安装。
->    - 提示「系统找不到指定的路径」（The system cannot find the path specified）：位置写错了，**先找到实际路径，不要直接安装**。
+>    - 提示「系统找不到指定的路径」（The system cannot find the path specified）或别的错误：没查成，**先找到实际路径再查一遍，不要直接安装**。
 > 3. 摘链接。只删链接本身，不动它指向的文件；不要加 `/s`：
 >
 >    ```bat
@@ -121,7 +121,7 @@ dsh plugin --profile desktop add link:C:/path/to/dsh-cloud-tunnel
 - 云服务器和手机 App 都不用动：不用重跑配置脚本，不用重新扫码或重装 App。
 
 **安全**
-- 修复换 Bridge Token 踢不干净旧设备：换令牌的那一刻，拿旧令牌、正在等 DSH 响应的请求，会反过来得到新令牌的 7 天会话。这个问题以前的版本就有。
+- 修复换 Bridge Token 踢不干净旧设备：以前只断开实时连接，旧设备还在路上的普通请求照样执行（比如改设置），还可能拿到新令牌或新会话。现在换令牌时一并断开。这个问题以前的版本就有。
 - DSH 重启期间，网桥不再把请求转发到 DSH 用过的旧端口。
 
 **排错**

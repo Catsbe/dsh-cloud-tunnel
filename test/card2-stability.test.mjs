@@ -115,27 +115,85 @@ test("rotating the token closes already-open WebSocket connections", async () =>
   h.token = r.body.bridgeToken;
 });
 
-test("a request in flight during a token rotation does not get a session for the new token", async () => {
-  // The fake DSH answers once the whole body has arrived, so this request stays in flight until req.end().
+/** Start a POST through the bridge with the current token and hold back its last byte until finish(). */
+async function holdRequest(path, body) {
   const req = httpRequest({
-    host: "127.0.0.1", port: h.localPort, method: "POST", path: "/slow",
-    headers: { Host: `127.0.0.1:${h.localPort}`, "X-DSH-Bridge-Token": h.token, "Content-Length": 2 }
+    host: "127.0.0.1", port: h.localPort, method: "POST", path,
+    headers: {
+      Host: `127.0.0.1:${h.localPort}`, "X-DSH-Bridge-Token": h.token,
+      "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body)
+    }
   });
-  const answered = new Promise((resolve, reject) => { req.on("response", resolve); req.on("error", reject); });
-  req.write("a");
-  for (let i = 0; i < 100 && !h.upstream.requests.includes("/slow"); i += 1) await sleep(20);
-  assert.ok(h.upstream.requests.includes("/slow"), "precondition: the request must have reached DSH");
+  const answer = new Promise((resolve) => {
+    req.on("response", (res) => { let text = ""; res.on("data", (c) => { text += c; }); res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, text })); });
+    req.on("error", (error) => resolve({ status: 0, headers: {}, text: error.code || error.message }));
+  });
+  const seen = h.upstream.requests.length;
+  req.write(body.slice(0, -1));
+  for (let i = 0; i < 100 && h.upstream.requests.length === seen; i += 1) await sleep(20);
+  assert.equal(h.upstream.requests.length, seen + 1, "precondition: the request must have reached DSH");
+  return { answer, finish: () => { try { req.end(body.slice(-1)); } catch {} } };
+}
 
-  const rotated = await h.adminPost("/api/cloud-tunnel/rotate-token", {});
-  assert.equal(rotated.status, 200);
-  h.token = rotated.body.bridgeToken;
-  req.end("b");
-  const res = await answered;
-  res.resume();
-  const session = String(res.headers["set-cookie"]).split(";")[0];
-  assert.match(session, /^dsh-bridge-session=v1\./);
-  const reuse = await bridgeRequest(h.localPort, { path: "/", headers: { Cookie: session } });
-  assert.equal(reuse.status, 401, "a session obtained with the old token must not survive the rotation");
+async function rotateToken() {
+  const r = await h.adminPost("/api/cloud-tunnel/rotate-token", {});
+  assert.equal(r.status, 200);
+  h.token = r.body.bridgeToken;
+}
+
+test("rotating the token cuts off a request that is still under way, without giving it a session", async () => {
+  const held = await holdRequest("/slow", "ab");
+  await rotateToken();
+  held.finish();
+  const r = await held.answer;
+  assert.equal(r.status, 401);
+  assert.equal(r.headers["set-cookie"], undefined);
+});
+
+test("settings an old device was still sending when the token was rotated are not saved", async () => {
+  const before = h.readConfigFile().publicUrl;
+  const held = await holdRequest("/api/cloud-tunnel/config", JSON.stringify({ publicUrl: "https://old-device.example" }));
+  await rotateToken();
+  held.finish();
+  assert.equal((await held.answer).status, 401);
+  await sleep(200);
+  assert.equal(h.readConfigFile().publicUrl, before);
+});
+
+test("a status read under way during a rotation never reveals the new token", async () => {
+  // DSH takes its time to admit the old device's request; the rotation happens meanwhile.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  h.setAdmit(async (req) => {
+    if (!req.headers["x-harness-admin"]) await gate;
+    return { peer: { principal: "owner" } };
+  });
+  try {
+    const seen = h.upstream.requests.length;
+    const old = bridgeRequest(h.localPort, { path: "/api/cloud-tunnel/status", headers: { "X-DSH-Bridge-Token": h.token } });
+    for (let i = 0; i < 100 && h.upstream.requests.length === seen; i += 1) await sleep(20);
+    await rotateToken();
+    release();
+    const r = await old;
+    assert.equal(r.status, 401);
+    assert.ok(!r.text.includes(h.token));
+  } finally { release(); h.resetAdmit(); }
+});
+
+test("a phone that rotates the token itself still gets the new one", async () => {
+  const post = (token) => bridgeRequest(h.localPort, {
+    method: "POST", path: "/api/cloud-tunnel/rotate-token", body: {},
+    headers: { "X-DSH-Bridge-Token": token, "Content-Type": "application/json" }
+  });
+  const old = h.token;
+  const r = await post(old);
+  assert.equal(r.status, 200);
+  assert.ok(r.json.bridgeToken && r.json.bridgeToken !== old);
+  h.token = r.json.bridgeToken;
+  assert.equal((await bridgeRequest(h.localPort, { path: "/", headers: { "X-DSH-Bridge-Token": h.token } })).status, 200);
+  // The number that exempts the rotating request comes from the bridge, never from the client.
+  const echoed = await bridgeRequest(h.localPort, { path: "/echo", headers: { "X-DSH-Bridge-Token": h.token, "X-DSH-Bridge-Request": "mine" } });
+  assert.match(echoed.json.headers["x-dsh-bridge-request"], /^[0-9a-f]{24}$/);
 });
 
 test("changing the bridge port closes open WebSockets and listens on the new port", async () => {

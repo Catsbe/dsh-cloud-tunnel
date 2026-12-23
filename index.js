@@ -24,9 +24,11 @@ const KNOWN_HOSTS_FILE = join(DSH_HOME, "cloud-tunnel-known_hosts");
 const BRIDGE_COOKIE_NAME = "dsh-bridge-session";
 const BRIDGE_SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const BRIDGE_RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
+// 网桥给每个转发的 HTTP 请求编的号，手机自己带的同名请求头会被覆盖。换令牌时靠它认出发起更换的那一个。
+const BRIDGE_REQUEST_HEADER = "x-dsh-bridge-request";
 
-// 插件访问 DSH 用的内部凭据：只在内存里，不落盘、不进日志、不发给手机。
-// 网桥鉴权通过后把它附在转给 DSH 的请求上，由插件注册到 DSH 的校验器（见 apply()）认出来。
+// 插件访问 DSH 用的内部凭据：只在内存里，不落盘、不进日志。手机自带的同名 Cookie 一律剥掉，
+// 网桥鉴权通过后才把它附在转给 DSH 的请求上，由插件注册到 DSH 的校验器（见 apply()）认出来。
 // 每次接上 DSH 都重新生成，插件停用或 DSH 重启网页服务后旧凭据随即作废。
 const DSH_CREDENTIAL_COOKIE = "dsh-cloud-tunnel-session";
 let dshLogin = null; // { credential, host, port }；null 表示现在没接上 DSH
@@ -378,6 +380,7 @@ export function apply(ctx) {
   let bridgeRetryTimer = null;
   let bridgeRetryAttempt = 0;
   const bridgeUpgradeConnections = new Set();
+  const bridgeRequests = new Map(); // 网桥上还没完成的 HTTP 请求：编号 → 断开它的函数
   const authFailures = new Map();
   let activeSshProc = null;
   let sshGeneration = 0;
@@ -915,6 +918,13 @@ export function apply(ctx) {
     bridgeUpgradeConnections.clear();
   }
 
+  // 换令牌后，验过旧令牌但还没完成的请求必须断开：不然它们照样执行，还能读到新令牌。
+  function rejectPendingBridgeRequests(exceptId) {
+    for (const [id, reject] of [...bridgeRequests]) {
+      if (id !== exceptId) reject();
+    }
+  }
+
   function scheduleBridgeRetry(reason, targetDshPort, targetDshHost, targetIsHttps) {
     if (isDisposing) return;
     if (bridgeRetryAttempt >= BRIDGE_RETRY_DELAYS_MS.length) {
@@ -1198,11 +1208,8 @@ export function apply(ctx) {
       const sanitizedCookie = stripBridgeAndDshCookies(clientReqHeaders.cookie || "");
       clientReqHeaders.cookie = sanitizedCookie ? `${sanitizedCookie}; ${credentialCookie}` : credentialCookie;
 
-      // 现在就用刚验过的令牌签好会话。等 DSH 响应回来再签的话，这期间令牌若被换掉，
-      // 拿旧令牌的请求反而会得到新令牌的会话。
-      const newSessionCookie = auth.via === "token" && !auth.hasValidSession
-        ? buildBridgeSessionSetCookie(req, config.bridgeToken)
-        : null;
+      const requestId = randomBytes(12).toString("hex");
+      clientReqHeaders[BRIDGE_REQUEST_HEADER] = requestId;
 
       const proxyReq = httpRequest({
         hostname: connectHost,
@@ -1212,19 +1219,31 @@ export function apply(ctx) {
         headers: clientReqHeaders,
       }, (proxyRes) => {
         const resHeaders = { ...proxyRes.headers };
-        if (newSessionCookie) {
+        if (auth.via === "token" && !auth.hasValidSession) {
+          const cookieStr = buildBridgeSessionSetCookie(req, config.bridgeToken);
           const existing = resHeaders["set-cookie"];
           if (Array.isArray(existing)) {
-            resHeaders["set-cookie"] = [...existing, newSessionCookie];
+            resHeaders["set-cookie"] = [...existing, cookieStr];
           } else if (typeof existing === "string") {
-            resHeaders["set-cookie"] = [existing, newSessionCookie];
+            resHeaders["set-cookie"] = [existing, cookieStr];
           } else {
-            resHeaders["set-cookie"] = newSessionCookie;
+            resHeaders["set-cookie"] = cookieStr;
           }
         }
         res.writeHead(proxyRes.statusCode, resHeaders);
         proxyRes.pipe(res);
       });
+
+      bridgeRequests.set(requestId, () => {
+        proxyReq.destroy();
+        if (res.headersSent) {
+          res.destroy();
+          return;
+        }
+        res.writeHead(401, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", Connection: "close" });
+        res.end(JSON.stringify({ error: "Bridge Token 已更换，请重新登录" }));
+      });
+      res.once("close", () => bridgeRequests.delete(requestId));
 
       proxyReq.on("error", (err) => {
         if (!res.headersSent) {
@@ -1724,6 +1743,7 @@ export function apply(ctx) {
         }
         config.bridgeToken = generateBridgeToken();
         destroyBridgeUpgradeConnections();
+        rejectPendingBridgeRequests(req.headers[BRIDGE_REQUEST_HEADER]);
         saveConfig(config);
         logger.info(`[dsh-cloud-tunnel] Bridge token rotated (new token not logged)`);
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });

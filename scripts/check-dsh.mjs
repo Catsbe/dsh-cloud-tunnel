@@ -238,7 +238,7 @@ try {
   host = null;
   const secrets = [credential, renewed].filter(Boolean).map((cookie) => cookie.split("=")[1]);
   const leaks = filesContaining(home, secrets);
-  check("内部凭据没有写进任何文件（含日志）", secrets.length === 2 && leaks.length === 0, leaks.join("、"));
+  check("临时配置和日志文件里没有内部凭据的明文", secrets.length === 2 && leaks.length === 0, leaks.join("、"));
 } catch (error) {
   failed += 1;
   console.log(`失败  ${error.message}`);
