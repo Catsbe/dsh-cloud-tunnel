@@ -58,13 +58,14 @@ test("logger redacts dynamic secrets and known secret patterns", async () => {
   const samples = [
     "Cookie: dsh-auth-abcDEF123=v1.eyJ2ZXJzaW9uIjoxfQ.c2lnbmF0dXJl; other=1",
     "dsh-bridge-session=v1.eyJ2IjoxfQ.c2ln",
+    "Cookie: a=1; dsh-cloud-tunnel-session=cred_ABCDEFGHIJKLMNOPQRSTUVWX",
     "X-DSH-Bridge-Token: tok_ABCDEFGHIJKLMNOPQRSTUVWX",
     "Authorization: Bearer abc.def.ghi",
     "url?token=tok_ABCDEFGHIJKLMNOPQRSTUVWX&x=1"
   ];
   for (const s of samples) {
     const out = redact(s, []);
-    for (const leak of ["v1.eyJ2ZXJzaW9uIjoxfQ.c2lnbmF0dXJl", "v1.eyJ2IjoxfQ.c2ln", "tok_ABCDEFGHIJKLMNOPQRSTUVWX", "abc.def.ghi"]) {
+    for (const leak of ["v1.eyJ2ZXJzaW9uIjoxfQ.c2lnbmF0dXJl", "v1.eyJ2IjoxfQ.c2ln", "cred_ABCDEFGHIJKLMNOPQRSTUVWX", "tok_ABCDEFGHIJKLMNOPQRSTUVWX", "abc.def.ghi"]) {
       assert.ok(!out.includes(leak), `redact() leaked ${leak} from: ${s} → ${out}`);
     }
   }

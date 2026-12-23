@@ -50,7 +50,9 @@ export function firstNonLoopbackIpv4() {
 function startFakeDshWebServer(id, routes) {
   return new Promise((resolve) => {
     const upgrades = [];
+    const requests = [];
     const srv = createServer((req, res) => {
+      requests.push(req.url);
       const path = (req.url || "/").split("?")[0];
       const route = routes.find((r) => r.path === path);
       if (route) {
@@ -73,7 +75,7 @@ function startFakeDshWebServer(id, routes) {
       socket.on("data", (d) => socket.write(d)); // echo
       socket.on("error", () => {});
     });
-    srv.listen(0, "127.0.0.1", () => resolve({ srv, port: srv.address().port, upgrades, id }));
+    srv.listen(0, "127.0.0.1", () => resolve({ srv, port: srv.address().port, upgrades, requests, id }));
   });
 }
 
@@ -194,6 +196,11 @@ export async function startPlugin(opts = {}) {
   const mod = await import(pathToFileURL(join(REPO_ROOT, "index.js")).href);
   mod.apply(ctx);
 
+  const disposeWebScope = async () => {
+    for (const d of webDisposers.reverse()) { try { await d(); } catch {} }
+    webDisposers = [];
+  };
+
   const adminHeaders = (extra = {}) => ({ Host: `127.0.0.1:${upstream.port}`, "x-harness-admin": "owner", ...extra });
 
   const h = {
@@ -241,22 +248,45 @@ export async function startPlugin(opts = {}) {
       }
       return false;
     },
-    /**
-     * Simulate DSH restarting its internal webServer on a new random port without reloading the plugin:
-     * the old webServer scope is disposed (routes removed), the old server goes away, and the plugin's
-     * inject callback runs again with the new port.
-     */
-    async reinject(newId = "u2") {
-      for (const d of webDisposers.reverse()) { try { await d(); } catch {} }
-      webDisposers = [];
-      const old = upstream;
-      for (const u of old.upgrades) { try { u.socket.destroy(); } catch {} }
-      await closeServer(old.srv);
+    /** DSH's webServer goes away: its scope is disposed (routes, provider, identity) and its port is released. */
+    async stopWebServer() {
+      await disposeWebScope();
+      for (const u of upstream.upgrades) { try { u.socket.destroy(); } catch {} }
+      await closeServer(upstream.srv);
+    },
+    /** DSH's webServer comes back on a new random port and the plugin's inject callback runs again. */
+    async startWebServer(newId = "u2") {
       upstream = await startFakeDshWebServer(newId, routes);
       injectCb();
     },
+    /** Simulate DSH restarting its internal webServer on a new random port without reloading the plugin. */
+    async reinject(newId = "u2") {
+      await h.stopWebServer();
+      await h.startWebServer(newId);
+    },
+    /** DSH reloads its login services while the webServer keeps its port: no socket is closed on DSH's side. */
+    async reinjectSamePort() {
+      await disposeWebScope();
+      injectCb();
+    },
+    /**
+     * Reload overlap: a second plugin instance logs in to DSH at another address while the first instance's
+     * bridge is still up. Returns the second instance's disposer.
+     */
+    applySecondInstance(port) {
+      const disposers = [];
+      const own = (fn) => { const d = fn(); if (typeof d === "function") disposers.push(d); };
+      const webCtx = {
+        connection: { createPeer: () => ({}), authentication: { register() {} } },
+        webServer: { port, host: "127.0.0.1", protocol: "http:", register: () => () => {} },
+        effect: own,
+        get: () => undefined
+      };
+      mod.apply({ inject: (_deps, cb) => cb(webCtx), effect: own });
+      return async () => { for (const d of disposers.reverse()) await d(); };
+    },
     async dispose() {
-      for (const d of webDisposers.reverse()) { try { await d(); } catch {} }
+      await disposeWebScope();
       for (const d of disposers.reverse()) { try { await d(); } catch {} }
       for (const u of upstream.upgrades) { try { u.socket.destroy(); } catch {} }
       await closeServer(upstream.srv);

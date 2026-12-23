@@ -3,8 +3,9 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
-import { startPlugin, bridgeRequest, openUpgrade, readRepoFile, sleep } from "./harness.mjs";
+import { startPlugin, bridgeRequest, openUpgrade, waitForClose, readRepoFile, sleep } from "./harness.mjs";
 
 const CREDENTIAL = /dsh-cloud-tunnel-session=([A-Za-z0-9_-]+)/g;
 
@@ -73,7 +74,7 @@ test("a WebSocket upgrade with several Cookie lines still carries one credential
   socket.destroy();
 });
 
-test("the credential is never sent back to the phone", async () => {
+test("neither the ping nor the panel status contains the credential", async () => {
   const own = await readCredential();
   for (const path of ["/_dsh_ping", "/api/cloud-tunnel/status"]) {
     const r = await viaBridge(path);
@@ -100,15 +101,66 @@ test("the plugin no longer reads DSH's credentials file", () => {
   assert.ok(!/credentials\.ya?ml/.test(readRepoFile("index.js")));
 });
 
-test("a webServer restart replaces the provider, unloading the plugin withdraws it", async () => {
+test("while DSH's webServer is down, nothing is sent to the port it left behind", async () => {
+  const port = h.upstream.port;
+  await h.stopWebServer();
+  // Another program takes the released port, records what it receives and hangs up.
+  const received = [];
+  const squatter = createServer((socket) => {
+    socket.on("error", () => {});
+    socket.on("data", (data) => { received.push(data.toString("latin1")); socket.end(); });
+  });
+  await new Promise((resolve, reject) => { squatter.once("error", reject); squatter.listen(port, "127.0.0.1", resolve); });
+  try {
+    assert.equal((await viaBridge("/api/cloud-tunnel/status", { Cookie: "keep=1" })).status, 502);
+    assert.deepEqual(received, [], "HTTP request reached the old port");
+    const upgrade = await Promise.race([openUpgrade(h.localPort, { "X-DSH-Bridge-Token": h.token }), sleep(2000)]);
+    assert.deepEqual(received, [], "WebSocket upgrade reached the old port");
+    assert.match(upgrade?.statusLine ?? "no answer", /502/);
+    upgrade.socket.destroy();
+  } finally {
+    await new Promise((resolve) => squatter.close(resolve));
+    await h.startWebServer("u2");
+  }
+  assert.ok(await h.waitForBridge());
+  assert.equal((await viaBridge("/api/cloud-tunnel/status")).status, 200, "the phone works again once DSH is back");
+});
+
+test("a bridge left over from before a reload never sends the new login to its old address", async () => {
+  const disposeSecond = h.applySecondInstance(1);
+  try {
+    const seen = h.upstream.requests.length;
+    assert.equal((await viaBridge("/echo")).status, 502);
+    assert.equal(h.upstream.requests.length, seen, "the request must not reach the old address");
+  } finally { await disposeSecond(); }
+  await h.reinjectSamePort();
+  assert.equal((await viaBridge("/echo")).status, 200);
+});
+
+test("when DSH reloads its login services on the same port, the old login ends and the phone gets the new one", async () => {
+  const oldCredential = { headers: { cookie: `dsh-cloud-tunnel-session=${await readCredential()}` } };
+  const { socket, statusLine } = await openUpgrade(h.localPort, { "X-DSH-Bridge-Token": h.token });
+  assert.match(statusLine, /101/);
+  await h.reinjectSamePort();
+  assert.equal(await waitForClose(socket), true, "a live connection must end with the login it was opened with");
+  assert.equal(h.providers.length, 1);
+  assert.equal(h.providers[0].authenticate(oldCredential), undefined);
+  assert.equal((await viaBridge("/api/cloud-tunnel/status")).status, 200);
+});
+
+test("a webServer restart issues a new credential and withdraws the old one, unloading withdraws both", async () => {
   const first = h.providers[0];
-  const credential = { headers: { cookie: `dsh-cloud-tunnel-session=${await readCredential()}` } };
-  const firstPeer = first.authenticate(credential);
-  await h.reinject("u2");
+  const oldCredential = { headers: { cookie: `dsh-cloud-tunnel-session=${await readCredential()}` } };
+  const firstPeer = first.authenticate(oldCredential);
+  assert.ok(firstPeer);
+  await h.reinject("u3");
   assert.ok(await h.waitForBridge());
   assert.equal(h.providers.length, 1, "exactly one provider after a restart");
   assert.notEqual(h.providers[0], first);
   assert.ok(firstPeer.signal.aborted, "the previous identity must end with its webServer");
+  assert.equal(h.providers[0].authenticate(oldCredential), undefined, "the credential from before the restart must be refused");
+  const credential = { headers: { cookie: `dsh-cloud-tunnel-session=${await readCredential()}` } };
+  assert.ok(h.providers[0].authenticate(credential), "the new credential must be accepted");
   assert.equal((await viaBridge("/api/cloud-tunnel/status")).status, 200);
 
   disposed = true;

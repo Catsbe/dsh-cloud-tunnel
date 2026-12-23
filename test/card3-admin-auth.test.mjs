@@ -128,6 +128,25 @@ test("self-check reports incompatible when DSH stops accepting the credential, a
   assert.equal(proxied.status, 200, "requests through the bridge must be admitted by DSH");
 });
 
+test("self-check is ok only if DSH accepts the credential and clearly refuses requests without it", async () => {
+  const owner = { peer: { principal: "owner" } };
+  try {
+    for (const [without, withCredential, state] of [
+      [401, 200, "ok"], [403, 200, "ok"],
+      [503, 200, "unknown"], [500, 200, "unknown"], [200, 200, "unknown"],
+      [401, 404, "incompatible"], [200, 503, "incompatible"]
+    ]) {
+      h.setAdmit((req) => {
+        if (req.headers["x-harness-admin"]) return owner;
+        const status = /dsh-cloud-tunnel-session=/.test(req.headers.cookie || "") ? withCredential : without;
+        return status === 200 ? owner : { rejection: status };
+      });
+      const r = await h.adminPost("/api/cloud-tunnel/self-check", {});
+      assert.equal(r.body.state, state, `without credential: ${without}, with credential: ${withCredential}`);
+    }
+  } finally { h.resetAdmit(); }
+});
+
 // ---------- 3. Password login removed ----------
 
 test("old password config is migrated to key auth and the password is dropped", async () => {

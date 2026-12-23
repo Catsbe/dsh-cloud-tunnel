@@ -1,6 +1,7 @@
 // Card T2 acceptance: tunnel/bridge stability fixes.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { request as httpRequest } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { pathToFileURL } from "node:url";
 import { join, dirname } from "node:path";
@@ -112,6 +113,29 @@ test("rotating the token closes already-open WebSocket connections", async () =>
   const newTok = await bridgeRequest(h.localPort, { path: "/", headers: { "X-DSH-Bridge-Token": r.body.bridgeToken } });
   assert.equal(newTok.status, 200, "new token must work");
   h.token = r.body.bridgeToken;
+});
+
+test("a request in flight during a token rotation does not get a session for the new token", async () => {
+  // The fake DSH answers once the whole body has arrived, so this request stays in flight until req.end().
+  const req = httpRequest({
+    host: "127.0.0.1", port: h.localPort, method: "POST", path: "/slow",
+    headers: { Host: `127.0.0.1:${h.localPort}`, "X-DSH-Bridge-Token": h.token, "Content-Length": 2 }
+  });
+  const answered = new Promise((resolve, reject) => { req.on("response", resolve); req.on("error", reject); });
+  req.write("a");
+  for (let i = 0; i < 100 && !h.upstream.requests.includes("/slow"); i += 1) await sleep(20);
+  assert.ok(h.upstream.requests.includes("/slow"), "precondition: the request must have reached DSH");
+
+  const rotated = await h.adminPost("/api/cloud-tunnel/rotate-token", {});
+  assert.equal(rotated.status, 200);
+  h.token = rotated.body.bridgeToken;
+  req.end("b");
+  const res = await answered;
+  res.resume();
+  const session = String(res.headers["set-cookie"]).split(";")[0];
+  assert.match(session, /^dsh-bridge-session=v1\./);
+  const reuse = await bridgeRequest(h.localPort, { path: "/", headers: { Cookie: session } });
+  assert.equal(reuse.status, 401, "a session obtained with the old token must not survive the rotation");
 });
 
 test("changing the bridge port closes open WebSockets and listens on the new port", async () => {
